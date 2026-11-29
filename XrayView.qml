@@ -166,7 +166,7 @@ Rectangle {
         color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
+        wrapMode: Text.Wrap
     }
     component Action: Rectangle {
         property string title: ""
@@ -388,6 +388,7 @@ Rectangle {
                                 Label {
                                     objectName: "capacityStatus-" + capacityRow.modelData.id
                                     visible: text !== ""
+                                    width: Math.min(implicitWidth, parent.width)
                                     text: capacityRow.modelData.statusWord
                                     color: root.toneColor(capacityRow.modelData.statusTone)
                                 }
@@ -426,6 +427,7 @@ Rectangle {
                                         anchors.right: parent.right
                                         width: capacityCell.modelData.known ? Math.ceil(percentMetrics.advanceWidth) : parent.width
                                         horizontalAlignment: Text.AlignRight
+                                        wrapMode: capacityCell.modelData.known ? Text.NoWrap : Text.Wrap
                                         text: capacityCell.modelData.text
                                         color: root.toneColor(capacityCell.tone)
                                         Accessible.name: capacityCell.modelData.speech

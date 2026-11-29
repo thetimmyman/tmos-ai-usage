@@ -48,6 +48,12 @@ ShellRoot {
                     windows:[{name:'5h',remaining_pct:84},{name:'week',remaining_pct:12},{name:'month',remaining_pct:30}]},
                 {provider:'antigravity',status:'estimate',activity:{observed_turns:20,window_days:30,price:{monthly_usd:10}},
                     windows:[{name:'week',remaining_pct:120}]},
+                {provider:'monolith',label:'EnterpriseSubscriptionCapacityProviderNameWithoutSpaces60Chr',status:'stale',
+                    activity:{observed_turns:15,window_days:30,price:{monthly_usd:10}},
+                    windows:[{name:'5h',remaining_pct:43},{name:'week',remaining_pct:12}]},
+                {provider:'spaced60',label:'Spaced Capacity Provider Subscription Plan Label Sixty Chars',status:'ok',
+                    activity:{observed_turns:12,window_days:30,price:{monthly_usd:10}},
+                    windows:[{name:'5h',remaining_pct:84},{name:'week',remaining_pct:30},{name:'month',remaining_pct:10}]},
                 {provider:'quarry',label:'Quarry Agent',status:'error',windows:[{name:'5h',remaining_pct:90},{name:'week',remaining_pct:9},{name:'month',remaining_pct:30}]},
                 {provider:'orbital',label:'Orbital CLI',status:'unknown'},
                 {provider:'ledger',label:'Ledger Only',status:'ok',balance:{remaining_usd:4,funded_usd:10}}
@@ -69,8 +75,20 @@ ShellRoot {
         function sameColor(a, b) {
             return ['r', 'g', 'b', 'a'].every(c => Math.abs(a[c] - b[c]) <= 1 / 255 + 1e-6);
         }
-        function checkCapacity(at, warn, low) {
-            var v = capacityView, lastY = -1;
+        function checkCapacity(at, warn, low, paletteMode) {
+            var v = capacityView, lastBottom = -1;
+            var accentDistinct = !window.sameColor(Commons.Color.accent, Commons.Color.foreground);
+            if (paletteMode === 'distinct') {
+                if (!accentDistinct || window.sameColor(Commons.Color.urgent, Commons.Color.foreground)
+                        || window.sameColor(Commons.Color.urgent, Commons.Color.accent)
+                        || window.sameColor(v.secondary, Commons.Color.foreground)
+                        || window.sameColor(v.secondary, Commons.Color.accent))
+                    console.error('ERROR synthetic theme tokens are not distinct at ' + at);
+            } else if (paletteMode === 'fallback') {
+                if (accentDistinct || window.sameColor(Commons.Color.urgent, Commons.Color.foreground)
+                        || window.sameColor(v.secondary, Commons.Color.foreground))
+                    console.error('ERROR fallback palette tokens did not match expected Omarchy fallback at ' + at);
+            }
             if (v.warnHeadroomPct !== warn || v.lowHeadroomPct !== low)
                 console.error('ERROR capacity thresholds are ' + v.warnHeadroomPct + '/' + v.lowHeadroomPct + ' at ' + at + ', expected ' + warn + '/' + low);
             if (countCanvases(v) !== 1) console.error('ERROR capacity line chart still drawn: ' + countCanvases(v) + ' canvases at ' + at);
@@ -83,17 +101,42 @@ ShellRoot {
                 var row = window.findNamed(v, 'capacityRow-' + p.id);
                 if (!row || !row.visible) { console.error('ERROR capacity row missing for ' + p.id + ' at ' + at); return; }
                 var y = row.mapToItem(v, 0, 0).y;
-                if (y <= lastY) console.error('ERROR capacity rows not in ranking order at ' + p.id);
-                lastY = y;
+                var rowBottom = row.mapToItem(v, 0, row.height).y;
+                if (y < lastBottom - 1) console.error('ERROR capacity rows overlap or not in ranking order at ' + p.id + ' (' + at + ')');
+                lastBottom = rowBottom;
                 var name = window.findNamed(v, 'capacityName-' + p.id);
                 if (!name || name.text !== p.valueLabel + ' · ' + p.name || name.truncated || name.elide !== Text.ElideNone
                         || name.contentWidth > name.width + 1 || name.height + 1 < name.contentHeight)
-                    console.error('ERROR capacity name not shown in full for ' + p.id + ' at ' + at + ': ' + (name ? name.text : 'missing'));
+                    console.error('ERROR capacity name not shown in full for ' + p.id + ' at ' + at + ': ' + (name ? name.text + ' w=' + name.width + ' cw=' + name.contentWidth : 'missing'));
+                var nameRight = name ? name.mapToItem(v, name.width, 0).x : 0;
+                var namePaintedRight = name ? name.mapToItem(v, name.contentWidth, 0).x : 0;
+                if (name && namePaintedRight > nameRight + 1)
+                    console.error('ERROR capacity name overflows name column for ' + p.id + ' at ' + at + ': x2=' + namePaintedRight + ' colRight=' + nameRight);
+                if (name && name.mapToItem(v, 0, name.height).y > rowBottom + 1)
+                    console.error('ERROR capacity name overflows row height for ' + p.id + ' at ' + at);
                 var status = window.findNamed(v, 'capacityStatus-' + p.id);
                 var shown = !!status && status.visible && status.text !== '';
                 if (p.status === 'ok' ? shown : !(shown && status.text === p.statusLabel))
                     console.error('ERROR capacity status word for ' + p.id + ' (' + p.status + '): ' + (status ? '"' + status.text + '" visible=' + status.visible : 'missing'));
-                var nameRight = name ? name.mapToItem(v, name.width, 0).x : 0;
+                if (shown) {
+                    if (status.truncated || status.contentWidth > status.width + 1 || status.height + 1 < status.contentHeight)
+                        console.error('ERROR capacity status clipped for ' + p.id + ' at ' + at);
+                    if (!window.sameColor(status.color, window.toneToken(p.statusTone)))
+                        console.error('ERROR capacity status colour for ' + p.id + ' is not the ' + p.statusTone + ' token at ' + at);
+                    var statusRight = status.mapToItem(v, status.contentWidth, 0).x;
+                    var colRight = name && name.parent ? name.parent.mapToItem(v, name.parent.width, 0).x : nameRight;
+                    if (statusRight > colRight + 1)
+                        console.error('ERROR capacity status overflows name column for ' + p.id + ' at ' + at + ': x2=' + statusRight + ' colRight=' + colRight);
+                    if (status.mapToItem(v, 0, status.height).y > rowBottom + 1)
+                        console.error('ERROR capacity status overflows row height for ' + p.id + ' at ' + at);
+                    if (name) {
+                        var statusPos = status.mapToItem(v, 0, 0);
+                        var nameBottom = name.mapToItem(v, 0, name.height).y;
+                        if (statusPos.y < nameBottom - 1 && statusPos.x < namePaintedRight - 1)
+                            console.error('ERROR capacity status overlaps name for ' + p.id + ' at ' + at);
+                    }
+                }
+                var colRightEdge = name && name.parent ? name.parent.mapToItem(v, name.parent.width, 0).x : nameRight;
                 ['5h', 'week', 'month'].forEach(function(k) {
                     var id = p.id + '-' + k;
                     var cell = window.findNamed(v, 'capacityCell-' + id), text = window.findNamed(v, 'capacityText-' + id);
@@ -105,12 +148,16 @@ ShellRoot {
                     var tone = p.status === 'ok' || rawTone !== 'ok' ? rawTone : 'muted';
                     var label = { '5h': '5h', week: 'Week', month: 'Month' }[k];
                     var wording = known ? Math.round(w.remainingPct) + '%' : (p.status === 'ok' || anyKnown ? 'not reported' : 'no reading');
-                    if (cell.mapToItem(v, 0, 0).x < nameRight) console.error('ERROR capacity cell overlaps the name for ' + id + ' at ' + at);
+                    if (cell.mapToItem(v, 0, 0).x < Math.max(colRightEdge, namePaintedRight))
+                        console.error('ERROR capacity cell overlaps the name for ' + id + ' at ' + at);
+                    if (cell.mapToItem(v, cell.width, 0).x > v.width + 1)
+                        console.error('ERROR capacity cell clips panel width for ' + id + ' at ' + at);
                     if (text.text !== wording) console.error('ERROR capacity text for ' + id + ': ' + text.text + ' expected ' + wording);
                     var speech = p.valueLabel + ' · ' + p.name + (p.status === 'ok' ? '' : ' (' + p.statusLabel + ')') + ' ' + label + ': ' + wording;
                     if (text.Accessible.name !== speech) console.error('ERROR capacity accessible name for ' + id + ': ' + text.Accessible.name);
                     if (track.visible !== known) console.error('ERROR capacity meter track visible=' + track.visible + ' for ' + id + ' (reading known: ' + known + ')');
-                    if (!text.visible || text.contentWidth > cell.width + 1) console.error('ERROR capacity text clipped for ' + id + ' at ' + at);
+                    if (!text.visible || text.contentWidth > cell.width + 1 || text.height + 1 < text.contentHeight)
+                        console.error('ERROR capacity text clipped for ' + id + ' at ' + at);
                     if (cell.tone !== tone) console.error('ERROR capacity tone for ' + id + ': ' + cell.tone + ' expected ' + tone);
                     if (!window.sameColor(text.color, window.toneToken(tone))) console.error('ERROR capacity text colour for ' + id + ' is not the ' + tone + ' token');
                     if (known) {
@@ -118,18 +165,88 @@ ShellRoot {
                         if (!track.visible || track.width < 8 || Math.abs(fill.width - expected) > 1)
                             console.error('ERROR capacity meter for ' + id + ': fill ' + fill.width + ' of ' + track.width + ' expected ' + expected);
                         if (!window.sameColor(fill.color, window.toneToken(tone))) console.error('ERROR capacity fill colour for ' + id + ' is not the ' + tone + ' token');
+                        if (tone === 'muted' && window.sameColor(fill.color, Commons.Color.foreground))
+                            console.error('ERROR muted capacity fill uses the live colour for ' + id + ' at ' + at);
+                        if (tone === 'warn' && (window.sameColor(fill.color, v.secondary) || (accentDistinct && window.sameColor(fill.color, Commons.Color.foreground))))
+                            console.error('ERROR warn capacity fill colour is not distinct for ' + id + ' at ' + at);
+                        if (tone === 'urgent' && (window.sameColor(fill.color, Commons.Color.foreground) || window.sameColor(fill.color, v.secondary)))
+                            console.error('ERROR urgent capacity fill colour is not distinct for ' + id + ' at ' + at);
                         if (track.mapToItem(v, track.width, 0).x > text.mapToItem(v, 0, 0).x + 0.5) console.error('ERROR capacity meter runs under its number for ' + id + ' at ' + at);
                     } else if (fill.visible && fill.width > 0) console.error('ERROR capacity not-reported cell has a fill for ' + id);
                 });
             });
-            var stale = window.findNamed(v, 'capacityFill-nimbus-5h');
-            if (!stale || window.sameColor(stale.color, Commons.Color.foreground)) console.error('ERROR stale capacity fill uses the live colour');
+            var staleCell = window.findNamed(v, 'capacityCell-nimbus-5h');
+            var staleFill = window.findNamed(v, 'capacityFill-nimbus-5h');
+            var staleTone = Model.tone(43, warn, low);
+            if (staleTone === 'ok') staleTone = 'muted';
+            if (!staleCell || !staleFill || staleCell.tone !== staleTone || !window.sameColor(staleFill.color, window.toneToken(staleTone)))
+                console.error('ERROR stale capacity fill does not match expected ' + staleTone + ' tone at ' + at);
+            if (staleTone === 'muted' && window.sameColor(staleFill.color, Commons.Color.foreground))
+                console.error('ERROR stale capacity fill uses the live colour at ' + at);
+            if (staleTone === 'warn' && accentDistinct && window.sameColor(staleFill.color, Commons.Color.foreground))
+                console.error('ERROR stale warn capacity fill uses the live colour when accent differs at ' + at);
+            var estCell = window.findNamed(v, 'capacityCell-antigravity-week');
+            var estFill = window.findNamed(v, 'capacityFill-antigravity-week');
+            if (!estCell || !estFill || estCell.tone !== 'muted' || window.sameColor(estFill.color, Commons.Color.foreground))
+                console.error('ERROR non-live estimate capacity fill uses the live colour at ' + at);
+            var urgentCell = window.findNamed(v, 'capacityCell-acme-week');
+            var urgentFill = window.findNamed(v, 'capacityFill-acme-week');
+            if (!urgentCell || !urgentFill || urgentCell.tone !== 'urgent' || !window.sameColor(urgentFill.color, Commons.Color.urgent)
+                    || window.sameColor(urgentFill.color, Commons.Color.foreground))
+                console.error('ERROR urgent capacity fill does not use the urgent colour at ' + at);
         }
-        Timer { interval: 600; running: true; onTriggered: { window.checkCapacity('520px', 35, 15); capacityView.width = 1280; } }
-        Timer { interval: 740; running: true; onTriggered: window.checkCapacity('1280px', 35, 15) }
+        Timer { interval: 600; running: true; onTriggered: { window.checkCapacity('520px', 35, 15, 'any'); capacityView.width = 1280; } }
+        Timer { interval: 720; running: true; onTriggered: window.checkCapacity('1280px', 35, 15, 'any') }
         // Thresholds the Budget panel hands over change the tones (the panel's own are 35 and 15).
-        Timer { interval: 780; running: true; onTriggered: { capacityView.warnHeadroomPct = 90; capacityView.lowHeadroomPct = 40; } }
-        Timer { interval: 920; running: true; onTriggered: window.checkCapacity('1280px thresholds 90/40', 90, 40) }
+        Timer { interval: 760; running: true; onTriggered: { capacityView.warnHeadroomPct = 90; capacityView.lowHeadroomPct = 40; } }
+        Timer { interval: 880; running: true; onTriggered: window.checkCapacity('1280px thresholds 90/40', 90, 40, 'any') }
+        // Narrow and wide controls under a 16px body-small theme override with a legal 60-char single-token name.
+        Timer { interval: 920; running: true; onTriggered: {
+            Commons.Color.loadUserShell('[font]\nbody-small = 16\n');
+            capacityView.width = 520;
+            capacityView.warnHeadroomPct = 35;
+            capacityView.lowHeadroomPct = 15;
+        } }
+        Timer { interval: 1040; running: true; onTriggered: {
+            if (Commons.Style.font.bodySmall !== 16) console.error('ERROR 16px body-small override did not apply: ' + Commons.Style.font.bodySmall);
+            var mono = window.findNamed(capacityView, 'capacityName-monolith');
+            if (!mono || mono.lineCount < 2) console.error('ERROR 60-char single-token name did not wrap at 520px body-small 16px');
+            window.checkCapacity('520px body-small 16px', 35, 15, 'any');
+            capacityView.width = 1280;
+        } }
+        Timer { interval: 1160; running: true; onTriggered: window.checkCapacity('1280px body-small 16px', 35, 15, 'any') }
+        // Explicit Omarchy fallback palette (foreground === accent), verifying default-text controls and 90/40 warn tone.
+        Timer { interval: 1200; running: true; onTriggered: {
+            Commons.Color.loadShell('');
+            Commons.Color.loadUserShell('');
+            Commons.Color.loadColors('foreground = "#cacccc"\nbackground = "#101315"\naccent = "#cacccc"\nred = "#a55555"\nmuted = "#707880"\n');
+            capacityView.width = 520;
+            capacityView.warnHeadroomPct = 35;
+            capacityView.lowHeadroomPct = 15;
+        } }
+        Timer { interval: 1320; running: true; onTriggered: {
+            window.checkCapacity('520px fallback palette 35/15', 35, 15, 'fallback');
+            capacityView.width = 1280;
+            capacityView.warnHeadroomPct = 90;
+            capacityView.lowHeadroomPct = 40;
+        } }
+        Timer { interval: 1440; running: true; onTriggered: window.checkCapacity('1280px fallback palette 90/40', 90, 40, 'fallback') }
+        // Synthetic theme whose accent differs from foreground, verifying warn vs ok/urgent/muted at default text size.
+        Timer { interval: 1480; running: true; onTriggered: {
+            Commons.Color.loadShell('');
+            Commons.Color.loadUserShell('');
+            Commons.Color.loadColors('foreground = "#e6e8ec"\nbackground = "#101315"\naccent = "#2da4ff"\nred = "#e05252"\nmuted = "#707880"\n');
+            capacityView.width = 520;
+            capacityView.warnHeadroomPct = 35;
+            capacityView.lowHeadroomPct = 15;
+        } }
+        Timer { interval: 1600; running: true; onTriggered: {
+            window.checkCapacity('520px synthetic theme 35/15', 35, 15, 'distinct');
+            capacityView.width = 1280;
+            capacityView.warnHeadroomPct = 90;
+            capacityView.lowHeadroomPct = 40;
+        } }
+        Timer { interval: 1720; running: true; onTriggered: window.checkCapacity('1280px synthetic theme 90/40', 90, 40, 'distinct') }
         Timer { interval: 220; running: true; onTriggered: {
             var rows = view.modelRows
             if (rows.length !== 1 || rows[0].value.model !== 'Example A' || rows[0].value.providers !== 2) console.error('ERROR model comparison missing')
@@ -253,7 +370,7 @@ ShellRoot {
             view.savePriceEditor();
             if (JSON.stringify(window.savedPrices[3]) !== JSON.stringify(['opencode-go','10','month'])) console.error('ERROR other provider inherited dirty draft');
         } }
-        Timer { interval: 1000; running: true; onTriggered: {
+        Timer { interval: 1800; running: true; onTriggered: {
             if (reviewSource.taskReviewLoading || reviewSource.taskReviewError !== '' || reviewSource.taskReviews.length !== 0) console.error('ERROR UsageSource review-list integration');
             console.log('XRAY_RUNTIME_OK'); Qt.quit()
         } }
