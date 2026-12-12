@@ -108,6 +108,32 @@ test('branch navigation rebaselines equal/larger histories instead of importing 
   assert.equal(rows[1].event_id, observation('branch-session', entry('actual-new')).event_id);
 });
 
+test('google-ai-ultra maps to antigravity and writes ledger-compatible pending events', async t => {
+  const ok = observation('ultra-session', entry('u1', 'google-ai-ultra'));
+  assert.equal(ok.provider, 'antigravity');
+  assert.equal(ok.errors, 0);
+  assert.equal(ok.assistant_error, false);
+  const err = observation('ultra-session', entry('u2', 'google-ai-ultra', 'error'));
+  assert.equal(err.provider, 'antigravity');
+  assert.equal(err.errors, 0);
+  assert.equal(err.assistant_error, true);
+  const root = await sandbox(t), directory = path.join(root, 'outcome-events');
+  const warnings = [];
+  const writer = createObserver({directory, onError: code => warnings.push(code)});
+  writer.enqueue(ok); writer.enqueue(err); await writer.close();
+  assert.deepEqual(warnings, []);
+  const rows = await events(directory);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].type, 'task_registered');
+  assert.equal(rows[0].provider, 'antigravity');
+  assert.equal(rows.filter(e => e.type === 'task_finalized').length, 0);
+  const sidecar = (await fs.readdir(directory)).find(name => name.endsWith('.assistant-errors.json'));
+  assert.equal(JSON.parse(await fs.readFile(path.join(directory, sidecar))).event_ids.length, 1);
+  const result = spawnSync('python3', ['-c', `import sys,json;sys.path.insert(0,'collector');import outcome_ingest;from pathlib import Path;p=Path(sys.argv[1]);r=outcome_ingest.ingest(p);assert r['rejected_files']==0,r;d=json.loads((p/'outcome-ledger.json').read_text());tasks=list(d['tasks'].values());assert len(tasks)==1 and tasks[0]['provider']=='antigravity' and tasks[0]['status']=='pending' and tasks[0]['turns']==2,tasks;print(r['applied'])`, root], {encoding: 'utf8'});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '3');
+});
+
 test('session replacement start after shutdown observes first new turn with fresh writer', async t => {
   const root = await sandbox(t), prior = process.env.TMOS_USAGE_STATE_DIR;
   process.env.TMOS_USAGE_STATE_DIR = root;

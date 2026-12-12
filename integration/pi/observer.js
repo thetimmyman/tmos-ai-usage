@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const PROVIDERS = Object.freeze({commandcode: 'command-code', 'command-code': 'command-code',
-  clinepass: 'clinepass', 'opencode-go': 'opencode-go', 'openai-codex': 'codex'});
+  clinepass: 'clinepass', 'opencode-go': 'opencode-go', 'openai-codex': 'codex',
+  'google-ai-ultra': 'antigravity'});
 const hash = value => createHash('sha256').update(value).digest('hex');
 
 export function observation(sessionId, entry) {

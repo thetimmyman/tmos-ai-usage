@@ -11,7 +11,7 @@ from datetime import datetime
 
 MAX_EVENTS = 5000
 MAX_BYTES = 2 * 1024 * 1024
-PROVIDERS = {'command-code', 'clinepass', 'opencode-go', 'codex'}
+PROVIDERS = {'command-code', 'clinepass', 'opencode-go', 'codex', 'antigravity'}
 
 
 def read_private(path):
