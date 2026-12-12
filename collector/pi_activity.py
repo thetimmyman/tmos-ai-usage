@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ALIASES = {'commandcode': 'command-code', 'command-code': 'command-code',
-           'clinepass': 'clinepass', 'opencode-go': 'opencode-go', 'openai-codex': 'codex'}
+           'clinepass': 'clinepass', 'opencode-go': 'opencode-go', 'openai-codex': 'codex',
+           'google-ai-ultra': 'antigravity'}
 HEADER_MAX = 64 * 1024  # a session header is one small JSON line
 LINEAGE_MAX = 16  # parentSession links followed from one session, at most
 SCAN_MAX_FILES = 600  # the newest session files a turn count reads (and their ancestors, see with_ancestors)

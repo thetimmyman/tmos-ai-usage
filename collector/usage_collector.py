@@ -1293,6 +1293,7 @@ PI_ALIASES = {
     "clinepass": "clinepass",
     "opencode-go": "opencode-go",
     "openai-codex": "codex",
+    "google-ai-ultra": "antigravity",
 }
 
 

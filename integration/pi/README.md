@@ -38,7 +38,8 @@ Session entries are inspected through Pi's in-memory SessionManager metadata API
 no transcript files are scanned.
 
 Mappings are explicit: `commandcode`/`command-code` → `command-code`, `clinepass`,
-`opencode-go`, and `openai-codex` → `codex`. Unknown/local providers and generic
+`opencode-go`, `openai-codex` → `codex`, and `google-ai-ultra` → `antigravity`.
+Unknown/local providers and generic
 `anthropic` API use are excluded; a model name never proves a subscription identity.
 Each provider within a mixed session gets a distinct pending segment in cohort
 `pi-observed-provider-session`. Never accept these aggregate segments as completed

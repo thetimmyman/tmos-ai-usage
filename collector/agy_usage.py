@@ -334,14 +334,45 @@ def scan_stats(c, now=None, root=None, state_dir=None):
                                          "*/.system_generated/logs/transcript*.jsonl", include=_is_anchor,
                                          siblings=lambda p: _exports(p.parent))
     partial = sum(1 for part in parts if part.get("partial"))
+    agy_active = bool(c._absorb(parts, now).days)
+    pi_included = False
+    if root is None:
+        pi_parts, pi_scan = c._scan_pi_transcripts("antigravity", now, state_dir)
+        pi_share = c._pi_share(pi_parts, now) if pi_parts else None
+        if pi_share and (pi_share["pi_prompts"] > 0 or pi_share["pi_sessions"] > 0):
+            parts.extend(pi_parts)
+            scanned = {
+                "files_scanned": scanned["files_scanned"] + pi_scan["files_scanned"],
+                "files_cached": scanned["files_cached"] + pi_scan["files_cached"],
+                **pi_share,
+            }
+            pi_included = True
     stats = c._absorb(parts, now)
-    stats.source = "~/.gemini/antigravity-cli/brain"
+    stats.source = "~/.gemini/antigravity-cli/brain" + (
+        " + " + c._pi_source() if pi_included else ""
+    )
     stats.scan = {**scanned, "files_partial": partial}
     result = stats.finish(now, "antigravity", state_dir)
     if result["available"]:
-        result["note"] = (result.get("note", "") + " Local activity only. Tokens are reported input + output; cache overlap and model names are unspecified. History may include other sign-ins.").strip()
+        if pi_included:
+            note = (
+                " Local activity only; includes Pi google-ai-ultra sessions"
+                " (quota uses Google's separate third-party monthly allowance, not agy windows)."
+            )
+            if agy_active or result.get("scan", {}).get("retained_days"):
+                note += (
+                    " agy transcripts report input + output tokens; cache overlap and model names"
+                    " are unspecified for agy. History may include other sign-ins."
+                )
+            result["note"] = (result.get("note", "") + note).strip()
+        else:
+            result["note"] = (
+                result.get("note", "")
+                + " Local activity only. Tokens are reported input + output; cache overlap and"
+                " model names are unspecified. History may include other sign-ins."
+            ).strip()
         if partial:
             mib = MAX_TRANSCRIPT // (1024 * 1024)
             result["note"] += (f" Incomplete: {partial} transcript(s) over {mib} MiB; only the most recent {mib} MiB"
                                " of each is counted.")
-    return result
+    return c._pi_followed(result) if root is None else result

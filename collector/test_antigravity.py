@@ -815,5 +815,151 @@ class FifthReviewTest(unittest.TestCase):
         self.assertEqual((after["totals"]["prompts"], after["totals"]["tokens"]), (2, 40))
 
 
+class GoogleAiUltraPiTest(unittest.TestCase):
+    def test_merges_pi_google_ai_ultra_alongside_antigravity_without_double_counting(self):
+        at = NOW.isoformat()
+        pi_rows = [
+            {"type": "session", "id": "pi-ultra-1"},
+            {"type": "message", "id": "u1", "timestamp": at, "message": {"role": "user", "content": "PRIVATE_PROMPT"}},
+            {"type": "message", "id": "a1", "timestamp": at, "message": {
+                "role": "assistant", "provider": "google-ai-ultra", "model": "gemini-4-neon",
+                "usage": {"input": 200, "output": 50, "cacheRead": 30, "cacheWrite": 10, "totalTokens": 290}}},
+            {"type": "message", "id": "u2", "timestamp": at, "message": {"role": "user", "content": "x"}},
+            {"type": "message", "id": "a2", "timestamp": at, "message": {
+                "role": "assistant", "provider": "google-ai-ultra", "model": "google-ai-ultra/gemini-3.5-pro",
+                "usage": {"input": 40, "output": 10, "totalTokens": 50}}},
+            {"type": "message", "id": "u3", "timestamp": at, "message": {"role": "user", "content": "y"}},
+            {"type": "message", "id": "a3", "timestamp": at, "message": {
+                "role": "assistant", "provider": "openrouter", "model": "other/m",
+                "usage": {"input": 1000, "totalTokens": 1000}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            brain = home / ".gemini/antigravity-cli/brain"
+            _transcript(brain, [_prompt(0, NOW), _reply(1, NOW, 100, 20)])
+            _pi_file(home / ".pi/agent/sessions/project/ultra.jsonl", pi_rows)
+            state = home / "state"
+            with _pi_env(home):
+                stats = c.scan_antigravity_stats(NOW, None, state)
+                cached = c.scan_antigravity_stats(NOW, None, state)
+                document = {"providers": [{"provider": "antigravity", "stats": stats}]}
+                subscription_value.attach(document, home, NOW)
+        self.assertTrue(stats["available"])
+        self.assertEqual(stats["totals"]["prompts"], 3)
+        self.assertEqual(stats["totals"]["sessions"], 2)
+        self.assertEqual(stats["totals"]["tokens"], 460)
+        self.assertEqual(stats["scan"]["pi_prompts"], 2)
+        self.assertEqual(stats["scan"]["pi_sessions"], 1)
+        self.assertEqual(stats["source"], "~/.gemini/antigravity-cli/brain + ~/.pi/agent/sessions")
+        models = {m["id"]: m for m in stats["models"]}
+        self.assertEqual(set(models), {"gemini-4-neon", "gemini-3.5-pro"})
+        self.assertEqual(
+            (models["gemini-4-neon"]["input_tokens"], models["gemini-4-neon"]["output_tokens"],
+             models["gemini-4-neon"]["cache_read_tokens"], models["gemini-4-neon"]["cache_write_tokens"],
+             models["gemini-4-neon"]["total_tokens"]),
+            (200, 50, 30, 10, 290),
+        )
+        self.assertEqual(models["gemini-3.5-pro"]["total_tokens"], 50)
+        self.assertIn("google-ai-ultra", stats["note"])
+        self.assertIn("third-party monthly allowance", stats["note"])
+        self.assertNotIn("PRIVATE_", json.dumps(stats))
+        self.assertEqual(cached["scan"]["files_cached"], 2)
+        self.assertEqual(cached["scan"]["files_scanned"], 0)
+        self.assertEqual(cached["scan"]["pi_prompts"], 2)
+        self.assertEqual(cached["scan"]["pi_sessions"], 1)
+        activity = document["providers"][0]["activity"]
+        self.assertEqual(
+            (activity["observed_turns"], activity["pi_turns"], activity["cli_turns"], activity["observed_sessions"]),
+            (3, 2, 1, 2),
+        )
+        self.assertEqual(activity["source"], "~/.gemini/antigravity-cli/brain + ~/.pi/agent/sessions")
+
+    def test_pi_only_google_ai_ultra_when_brain_dir_is_empty(self):
+        at = NOW.isoformat()
+        pi_rows = [
+            {"type": "session", "id": "pi-ultra-only"},
+            {"type": "message", "id": "u1", "timestamp": at, "message": {"role": "user", "content": "x"}},
+            {"type": "message", "id": "a1", "timestamp": at, "message": {
+                "role": "assistant", "provider": "google-ai-ultra", "model": "gemini-4-neon",
+                "usage": {"input": 100, "output": 50, "totalTokens": 150}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _pi_file(home / ".pi/agent/sessions/project/ultra.jsonl", pi_rows)
+            with _pi_env(home):
+                stats = c.scan_antigravity_stats(NOW, None, home / "state")
+                document = {"providers": [{"provider": "antigravity", "stats": stats}]}
+                subscription_value.attach(document, home, NOW)
+        self.assertTrue(stats["available"])
+        self.assertEqual(stats["totals"]["prompts"], 1)
+        self.assertEqual(stats["totals"]["sessions"], 1)
+        self.assertEqual(stats["totals"]["tokens"], 150)
+        self.assertEqual(stats["scan"]["pi_prompts"], 1)
+        self.assertEqual(stats["scan"]["pi_sessions"], 1)
+        self.assertEqual(stats["source"], "~/.gemini/antigravity-cli/brain + ~/.pi/agent/sessions")
+        self.assertEqual([m["id"] for m in stats["models"]], ["gemini-4-neon"])
+        self.assertIn("google-ai-ultra", stats["note"])
+        activity = document["providers"][0]["activity"]
+        self.assertEqual(
+            (activity["observed_turns"], activity["pi_turns"], activity["cli_turns"], activity["observed_sessions"]),
+            (1, 1, 0, 1),
+        )
+
+    def test_unrelated_pi_sessions_do_not_pollute_antigravity_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _pi_file(home / ".pi/agent/sessions/project/cc.jsonl",
+                     [{"type": "session", "id": "cc-1"}] + _pi_turn(1, NOW, 50))
+            with _pi_env(home):
+                empty = c.scan_antigravity_stats(NOW, None, home / "state")
+            self.assertFalse(empty["available"])
+            self.assertEqual(empty["source"], "~/.gemini/antigravity-cli/brain")
+            self.assertNotIn("pi_prompts", empty["scan"])
+            brain = home / ".gemini/antigravity-cli/brain"
+            _transcript(brain, [_prompt(0, NOW), _reply(1, NOW, 100, 20)])
+            with _pi_env(home):
+                agy_only = c.scan_antigravity_stats(NOW, None, home / "state")
+            self.assertTrue(agy_only["available"])
+            self.assertEqual(agy_only["totals"]["prompts"], 1)
+            self.assertEqual(agy_only["totals"]["tokens"], 120)
+            self.assertEqual(agy_only["source"], "~/.gemini/antigravity-cli/brain")
+            self.assertNotIn("pi_prompts", agy_only["scan"])
+            self.assertNotIn("google-ai-ultra", agy_only["note"])
+
+    def test_api_mode_and_explicit_root_ignore_pi_google_ai_ultra(self):
+        at = NOW.isoformat()
+        pi_rows = [
+            {"type": "session", "id": "pi-ultra-1"},
+            {"type": "message", "id": "u1", "timestamp": at, "message": {"role": "user", "content": "x"}},
+            {"type": "message", "id": "a1", "timestamp": at, "message": {
+                "role": "assistant", "provider": "google-ai-ultra", "model": "gemini-4-neon",
+                "usage": {"input": 100, "output": 50, "totalTokens": 150}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _pi_file(home / ".pi/agent/sessions/project/ultra.jsonl", pi_rows)
+            brain = home / ".gemini/antigravity-cli/brain"
+            brain.mkdir(parents=True)
+            (brain.parent / "settings.json").write_text('{"modelProvider":"gemini"}')
+            with _pi_env(home):
+                api_mode = c.scan_antigravity_stats(NOW, None, home / "state")
+                explicit_root = c.scan_antigravity_stats(NOW, home / "isolated-brain", home / "state2")
+            self.assertFalse(api_mode["available"])
+            self.assertIn("API billing", api_mode["note"])
+            self.assertFalse(explicit_root["available"])
+            self.assertNotIn("pi_prompts", explicit_root["scan"])
+
+    def test_relative_pi_session_dir_is_reported_for_antigravity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            agent = home / ".pi/agent"
+            agent.mkdir(parents=True)
+            (agent / "settings.json").write_text(json.dumps({"sessionDir": ".pi/sessions"}))
+            with _pi_env(home):
+                stats = c.scan_antigravity_stats(NOW, None, home / "state")
+        self.assertEqual(stats["scan"]["pi_unfollowed"], "sessionDir")
+        self.assertIn("not counted", stats["note"])
+
+
 if __name__ == "__main__":
     unittest.main()
