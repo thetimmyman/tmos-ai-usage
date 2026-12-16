@@ -20,6 +20,13 @@ PY=${PYTHON:-python3}
 QMLLINT=${QMLLINT:-$(command -v qmllint || echo /usr/lib/qt6/bin/qmllint)}
 rc=0
 
+echo "== python: syntax errors and undefined names (ruff, rules in ruff.toml)"
+if command -v ruff >/dev/null 2>&1; then
+    ruff check . || rc=1
+else
+    echo "SKIP ruff not installed"
+fi
+
 echo "== request-log importer: offline accounting and privacy checks"
 "$PY" -m unittest discover -s collector -p 'test_*.py' || rc=1
 echo "== subscription ranking: shared model checks"
