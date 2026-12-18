@@ -1,0 +1,32 @@
+[package]
+name = "tmos-ai-usage"
+version = "0.3.2"
+edition = "2021"
+description = "Rust port of tmos-ai-usage collector, local transcript scanners, and ranking engine"
+license = "MIT"
+
+[lib]
+name = "tmos_ai_usage"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tmos-ai-usage"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3"
+ureq = "3"
+url = "2"
+walkdir = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
