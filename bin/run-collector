@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${TMOS_USAGE_USE_PYTHON:-}" && -x "${HOME:-}/.local/bin/tmos-ai-usage" ]]; then
+  exec "${HOME}/.local/bin/tmos-ai-usage" "$@"
+fi
+here="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec python3 "$here/collector/usage_collector.py" "$@"

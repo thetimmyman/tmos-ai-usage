@@ -19,7 +19,7 @@ Item {
     readonly property string collectorPath: {
         var override = Quickshell.env("TMOS_USAGE_COLLECTOR");
         if (override && override.length > 0) return override;
-        return Qt.resolvedUrl("collector/usage_collector.py").toString().replace(/^file:\/\//, "");
+        return Qt.resolvedUrl("bin/run-collector").toString().replace(/^file:\/\//, "");
     }
 
     property var setupState: ({})
@@ -115,7 +115,7 @@ Item {
         if (root.refreshing || collector.running) { root.refreshQueued = true; return; }
         root.refreshing = true;
         root.refreshError = "";
-        collector.command = ["python3", root.collectorPath, "--once", "--state-dir", root.stateDir];
+        collector.command = [root.collectorPath, "--once", "--state-dir", root.stateDir];
         collector.running = true;
     }
 
