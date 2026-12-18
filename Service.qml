@@ -28,7 +28,7 @@ Item {
     // The collector ships inside this plugin folder. Resolving it relative to this file means the
     // service is correct both when the plugin was installed by `omarchy plugin add` into
     // ~/.config/omarchy/plugins/ and when it is being run straight from a checkout.
-    readonly property string collectorPath: Qt.resolvedUrl("collector/usage_collector.py")
+    readonly property string collectorPath: Qt.resolvedUrl("bin/run-collector")
         .toString().replace(/^file:\/\//, "")
 
     // The plugin's own state, not another application's: removing the plugin can remove it too.
@@ -50,7 +50,7 @@ Item {
 
     function run() {
         if (collector.running) return;
-        collector.command = ["python3", root.collectorPath, "--once", "--state-dir", root.stateDir];
+        collector.command = [root.collectorPath, "--once", "--state-dir", root.stateDir];
         collector.running = true;
     }
 
