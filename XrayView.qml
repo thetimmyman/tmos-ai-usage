@@ -125,7 +125,8 @@ Rectangle {
         var a = p && p.activity ? p.activity : {}
         if (!(p && p.stats && p.stats.available) && !(typeof a.observed_turns === 'number' && a.observed_turns > 0))
             return 'Unavailable'
-        var text = 'Observed'
+        var text = typeof a.observed_turns === 'number' && a.window_days !== 30
+            ? 'Partial history' : 'Observed'
         if (typeof a.observed_turns === 'number') text += ' · ' + root.metric(a.observed_turns) + ' turns'
         if (p.stats && p.stats.available && p.stats.coverageDays > 0) text += ' · ' + root.metric(p.stats.coverageDays) + 'd window'
         return text
@@ -222,9 +223,10 @@ Rectangle {
             Label {
                 width: parent.width
                 color: root.secondary
+                wrapMode: Text.WordWrap
                 text: root.activityMode
-                    ? "* Ranked by observed turns over 30 days ÷ monthly fee. This measures utilization; validated task value needs more evidence."
-                    : "Validated ranks require outcomes and recognized spend for the same period and workload cohort. Unknown evidence stays unranked; free usage is separate."
+                    ? "Ranks use 30 days of local turns ÷ monthly fee. Counts with partial history are shown without a rank."
+                    : "Validated ranks require outcomes and recognized spend for the same period and workload cohort."
             }
             Rectangle { width: parent.width; height: 1; color: root.secondary; opacity: 0.4 }
             Row {
@@ -247,7 +249,17 @@ Rectangle {
                         Label { horizontalAlignment: Text.AlignRight; width: parent.width * 0.22; text: root.metric(root.activityMode ? modelData.activity.observed_turns : (modelData.economics && modelData.valueStatus !== "unranked" ? modelData.economics.validated_tasks : null)) }
                         Label { horizontalAlignment: Text.AlignRight; width: parent.width * 0.21; text: root.cashText(root.activityMode ? (modelData.activity.price ? modelData.activity.price.monthly_usd : null) : (modelData.economics && modelData.valueStatus !== "unranked" ? modelData.economics.spend_usd : null)) }
                     }
-                    Label { visible: root.selected !== null; width: parent.width; color: root.secondary; text: root.activityMode ? (modelData.activity.price ? modelData.activity.price.basis + ' · ' + root.metric(modelData.activity.pi_turns) + ' Pi turns included' : modelData.activity.reason || 'No local activity data') : modelData.economicsReason }
+                    Label {
+                        visible: root.selected !== null
+                        width: parent.width
+                        color: root.secondary
+                        wrapMode: Text.WordWrap
+                        text: !root.activityMode ? modelData.economicsReason
+                            : modelData.valueLabel === 'Partial history' ? (modelData.stats.note || 'The 30-day activity count is incomplete.')
+                            : modelData.valueLabel === 'No local turns' && modelData.stats.note ? modelData.stats.note
+                            : modelData.activity.price ? modelData.activity.price.basis + ' · ' + root.metric(modelData.activity.pi_turns) + ' Pi turns included'
+                            : modelData.activity.reason || 'No local activity data'
+                    }
                     Rectangle { width: parent.width; height: 1; color: Qt.alpha(Commons.Color.muted, 0.25) }
                 }
             }

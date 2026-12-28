@@ -418,6 +418,7 @@ function normalizeStats(raw) {
   return {
     available: true,
     source: String(raw.source || ""),
+    note: String(raw.note || ""),
     coverageDays: number(raw.coverage_days),
     days: days,
     models: models,

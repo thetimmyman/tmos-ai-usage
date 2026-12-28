@@ -54,15 +54,17 @@ function rankProviders(providers, context) {
 function rankActivity(providers) {
   var rows = providers.map(function(p) {
     var row = Object.assign({}, p), a = p.activity || {}, price = a.price || {}, n = a.observed_turns;
-    var valid = typeof n === 'number' && isFinite(n) && n >= 0 && Math.floor(n) === n
-      && a.window_days === 30 && typeof price.monthly_usd === 'number' && isFinite(price.monthly_usd) && price.monthly_usd >= 0;
+    var hasTurns = typeof n === 'number' && isFinite(n) && n >= 0 && Math.floor(n) === n;
+    var hasPrice = typeof price.monthly_usd === 'number' && isFinite(price.monthly_usd) && price.monthly_usd >= 0;
+    var valid = hasTurns && a.window_days === 30 && hasPrice;
     row.rankingMetric = 'activity';
     row.valueStatus = valid ? (price.monthly_usd > 0 ? 'provisional' : 'free') : 'unranked';
     row.valueScore = valid && price.monthly_usd > 0 ? n / price.monthly_usd : null;
     if (row.valueScore !== null && !isFinite(row.valueScore)) { row.valueStatus = 'unranked'; row.valueScore = null; }
     row.tasksPerDollar = null;
     row.valueRank = null;
-    row.valueLabel = row.valueStatus === 'free' ? 'Free*' : (price.monthly_usd === undefined ? 'Set price' : 'No activity');
+    row.valueLabel = row.valueStatus === 'free' ? 'Free*' : !hasPrice ? 'Set price'
+      : !hasTurns ? 'No local turns' : a.window_days !== 30 ? 'Partial history' : 'Unranked';
     return row;
   });
   rows.sort(function(a,b) {

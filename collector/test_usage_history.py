@@ -164,6 +164,21 @@ class UsageHistoryTest(unittest.TestCase):
         self.assertIn("incomplete", limited["note"].lower())
         self.assertEqual(collector.stats_for("codex", NOW)["today"]["tokens"], 18)
 
+    @unittest.skipUnless(shutil.which("zstd"), "requires the zstd command")
+    def test_oversized_record_does_not_qualify_as_a_complete_archive(self):
+        root = self.home / ".codex/sessions"
+        root.mkdir(parents=True)
+        row = {"type": "token_usage_record", "timestamp": NOW.isoformat(),
+               "payload": {"usage": {"total_tokens": 19}}}
+        data = json.dumps(row).encode() + b"\n"
+        path = root / "rollout-large-record.jsonl.zst"
+        path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data + b" " * 200))
+        with patch.object(collector, "MAX_ROLLOUT_LINE_BYTES", 180):
+            incomplete = collector.stats_for("codex", NOW)
+        self.assertEqual(incomplete["coverage_days"], 0)
+        self.assertIn("exceeded the decompression limit", incomplete["note"])
+        self.assertEqual(collector.stats_for("codex", NOW)["totals"]["tokens"], 19)
+
     def test_stored_history_outlives_the_chart_window(self):
         source = self.claude("older", 0, 7)
         collector.stats_for("claude-code", NOW)

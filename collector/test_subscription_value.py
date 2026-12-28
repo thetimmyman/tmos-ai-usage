@@ -28,6 +28,21 @@ class SubscriptionValueTest(unittest.TestCase):
         self.assertEqual(v.price_for({'provider':'claude-code','plan_tier':'default_claude_max_20x'}, {},now)['monthly_usd'],200)
         self.assertIsNone(v.price_for({'provider':'claude-code','plan':'max'}, {},now))
         self.assertIsNone(v.price_for({'provider':'opencode-go','plan':'OpenCode Go'}, {},datetime(2027,1,1,tzinfo=timezone.utc)))
+
+    def test_secondary_account_can_save_its_own_price(self):
+        with tempfile.TemporaryDirectory() as d:
+            accounts = Path(d, 'accounts.json')
+            accounts.write_text(json.dumps({'accounts': [
+                {'id': 'claude-code-2', 'type': 'claude-code', 'name': 'Secondary', 'config_dir': d},
+            ]}))
+            with patch.dict('os.environ', {'TMOS_USAGE_ACCOUNTS_FILE': str(accounts)}):
+                v.save_price(d, 'claude-code-2', 120, 'year')
+                with self.assertRaises(ValueError):
+                    v.save_price(d, 'claude-code-3', 120, 'year')
+            doc = {'providers': [{'provider': 'claude-code-2'}, {'provider': 'claude-code'}]}
+            v.attach(doc, d)
+            self.assertEqual(doc['providers'][0]['activity']['price']['monthly_usd'], 10)
+            self.assertIsNone(doc['providers'][1]['activity']['price'])
     def test_unknown_is_not_zero_and_invalid_amount(self):
         with tempfile.TemporaryDirectory() as d:
             doc={'providers':[{'provider':'codex','stats':{'available':False}}]}

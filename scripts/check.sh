@@ -47,16 +47,21 @@ DEAD=http://127.0.0.1:9
 # offline, and cannot reach a real endpoint: every fixture URL is a dead local port. The reject
 # directory is included on purpose — an unusable definition has to show up in the document too.
 FIXDEFS="$PWD/collector/fixtures/providers.d:$PWD/collector/fixtures/providers.reject.d"
+mkdir -p "$TMPRUN/.local/bin"
+# A locally installed legacy binary must not take over the X-Ray refresh.
+printf '%s\n' '#!/bin/sh' 'exit 19' > "$TMPRUN/.local/bin/tmos-ai-usage"
+chmod +x "$TMPRUN/.local/bin/tmos-ai-usage"
 env TMOS_USAGE_STATE_DIR="$TMPRUN" HOME="$TMPRUN" \
     TMOS_AGY_BIN="$TMPRUN/missing-agy" \
     OPENCODE_GO_BASE="$DEAD" CLINE_API_BASE="$DEAD" COMMAND_CODE_API_BASE="$DEAD" \
     CLAUDE_API_BASE="$DEAD" CODEX_BACKEND_BASE="$DEAD" \
     TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" \
-    "$PY" collector/usage_collector.py --once --no-offer-refresh --no-console-report >/dev/null 2>&1
+    bin/run-collector --once --no-offer-refresh --no-console-report >/dev/null 2>&1
 degraded_rc=$?
 "$PY" - "$TMPRUN/usage.json" <<'PYEOF'
 import json, sys
 doc = json.load(open(sys.argv[1]))
+assert "outcome_models" in doc and "outcome_import" in doc and "report_import" in doc
 rows = doc["providers"]
 bad = [r["provider"] for r in rows if r["status"] == "ok"]
 builtins = {"claude-code", "codex", "clinepass", "command-code", "opencode-go", "antigravity"}

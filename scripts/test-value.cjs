@@ -44,6 +44,12 @@ console.log('PASS shared ranking: ordering, ties, free/unknown, coverage, period
 const activity = (id,n,price) => ({id,name:id,activity:{observed_turns:n,window_days:30,price:{monthly_usd:price}}});
 const ar = value.rankActivity([activity('slow',5,10),activity('fast',30,10),activity('free',2,0),activity('missing',3,undefined)]);
 assert.deepEqual(Array.from(ar,r=>r.valueLabel),['#1*','#2*','Free*','Set price']);
+const partial = activity('partial', 25, 10);
+partial.activity.window_days = null;
+assert.equal(value.rankActivity([partial])[0].valueLabel, 'Partial history');
+assert.equal(value.rankActivity([partial])[0].valueScore, null);
+assert.equal(value.rankActivity([activity('unobserved', null, 10)])[0].valueLabel, 'No local turns');
+assert.equal(value.rankActivity([activity('zero', 0, 10)])[0].valueScore, 0);
 assert.equal(ar[0].tasksPerDollar,null);
 assert.equal(ar[0].valueScore,3);
 assert.equal(ar[0].rankingMetric,'activity');

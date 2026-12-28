@@ -290,7 +290,8 @@ ShellRoot {
             function expect(actual, expected, label) {
                 if (actual !== expected) console.error('ERROR coverage ' + label + ': ' + actual + ' expected ' + expected);
             }
-            expect(view.localCoverageText({activity:{observed_turns:12},stats:{available:false}}), 'Observed · 12 turns', 'local observed')
+            expect(view.localCoverageText({activity:{observed_turns:12,window_days:30},stats:{available:false}}), 'Observed · 12 turns', 'local observed')
+            expect(view.localCoverageText({activity:{observed_turns:12,window_days:null},stats:{available:true,coverageDays:0}}), 'Partial history · 12 turns', 'local partial')
             expect(view.localCoverageText({activity:{observed_turns:0},stats:{available:false}}), 'Unavailable', 'local unavailable')
             expect(view.reportCoverageText({report:{source:'provider export',coverage:{contains_truncated_export:true}}}), 'Partial · truncated export', 'truncated report')
             expect(view.reportCoverageText({report:{source:'history',coverage:{kind:'accumulated_provider_history',stored_records:27,backfill_pending:true,complete:false}}}), '27 records · backfilling', 'history backfill')
