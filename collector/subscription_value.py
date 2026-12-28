@@ -43,8 +43,14 @@ def atomic_json(path, value):
 
 
 def save_price(directory, provider, price, cycle, *, source_kind='user', source_sha256=None):
-    if provider not in PROVIDERS or cycle not in ('month', 'year'):
-        raise ValueError('unsupported provider or billing cycle')
+    if cycle not in ('month', 'year'):
+        raise ValueError('unsupported billing cycle')
+    if provider not in PROVIDERS:
+        from usage_collector import load_definitions, load_extra_accounts
+
+        definitions, _ = load_definitions()
+        if not any(spec['id'] == provider for spec in (*load_extra_accounts(), *definitions)):
+            raise ValueError('unsupported provider')
     amount(price)
     if source_kind not in ('user', 'receipt'):
         raise ValueError('unsupported price source')
@@ -162,7 +168,7 @@ def attach(document, directory, now=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, required=True)
-    parser.add_argument('--provider', choices=PROVIDERS, required=True)
+    parser.add_argument('--provider', required=True)
     parser.add_argument('--amount', type=float, required=True)
     parser.add_argument('--cycle', choices=('month', 'year'), required=True)
     parser.add_argument('--source-kind', choices=('user', 'receipt'), default='user')

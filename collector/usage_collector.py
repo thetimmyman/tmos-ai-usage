@@ -770,7 +770,8 @@ def _jsonl_rows(path: Path):
         return
 
 
-MAX_ROLLOUT_BYTES = 512 * 1024 * 1024
+MAX_ROLLOUT_BYTES = 1024 * 1024 * 1024
+MAX_ROLLOUT_LINE_BYTES = 64 * 1024 * 1024
 
 
 class _RolloutDecodeLimitError(OSError):
@@ -787,9 +788,9 @@ def _codex_rows(path: Path):
         try:
             def lines():
                 remaining = MAX_ROLLOUT_BYTES
-                while line := proc.stdout.readline(remaining + 1):
+                while line := proc.stdout.readline(min(remaining, MAX_ROLLOUT_LINE_BYTES) + 1):
                     remaining -= len(line)
-                    if remaining < 0:
+                    if remaining < 0 or len(line) > MAX_ROLLOUT_LINE_BYTES:
                         raise _RolloutDecodeLimitError("rollout exceeds decompression limit")
                     yield line
             yield from _objects(lines())
