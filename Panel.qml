@@ -170,6 +170,7 @@ Ui.Panel {
         Ui.PanelKeyCatcher {
             id: catcher
             anchors.fill: parent
+            blocked: xrayView.visible && xrayView.priceEditorFocused
             onCloseRequested: root.close()
             onTextKey: function(text) {
                 if (text === "r" || text === "R") root.refresh();
@@ -203,8 +204,10 @@ Ui.Panel {
                 lowHeadroomPct: root.lowHeadroomPct
                 onBackRequested: root.xray = false
                 onSetupRequested: root.openSetup()
-                priceStatus: root.hostWidget ? root.hostWidget.usageSource.priceStatus : ""
-                priceError: root.hostWidget ? root.hostWidget.usageSource.priceError : ""
+                priceStatus: root.hostWidget && root.hostWidget.usageSource.priceFeedbackProvider === selectedId
+                    ? root.hostWidget.usageSource.priceStatus : ""
+                priceError: root.hostWidget && root.hostWidget.usageSource.priceFeedbackProvider === selectedId
+                    ? root.hostWidget.usageSource.priceError : ""
                 savingPrice: root.hostWidget ? root.hostWidget.usageSource.savingPrice : false
                 taskReviews: root.hostWidget ? root.hostWidget.usageSource.taskReviews : []
                 taskReviewTruncated: root.hostWidget ? root.hostWidget.usageSource.taskReviewTruncated : false

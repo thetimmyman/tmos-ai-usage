@@ -49,13 +49,14 @@ Rectangle {
     readonly property var selected: providers.filter(p => p.id === selectedId)[0] || null
     property string editorProviderId: ""
     property bool priceDirty: false
+    readonly property bool priceEditorFocused: priceInput.activeFocus
     function loadPriceEditor() {
         // Resolve from the source array: selected's binding may still refer to the
         // previous tab while selectedIdChanged is being delivered.
         var row = providers.filter(p => p.id === selectedId)[0];
         var p = row && row.activity ? row.activity.price : null;
         editorProviderId = row ? row.id : "";
-        priceInput.text = p ? String(p.amount_usd) : '';
+        priceInput.text = p && typeof p.amount_usd === 'number' ? String(p.amount_usd) : '';
         cycleInput.currentIndex = p && p.cycle === 'year' ? 1 : 0;
         priceDirty = false;
     }
@@ -217,7 +218,9 @@ Rectangle {
             }
             Label {
                 width: parent.width
-                text: root.selected ? root.selected.name + "  /  " + root.selected.plan : "All subscriptions · value comparison"
+                text: root.selected
+                    ? root.selected.name + (root.selected.plan ? "  /  " + root.selected.plan : "")
+                    : "All subscriptions · value comparison"
                 font.pixelSize: Style.font.subtitle
             }
             Label {
@@ -264,6 +267,54 @@ Rectangle {
                 }
             }
             Label { visible: !root.selected; width: parent.width; color: root.secondary; text: root.activityMode ? "Fees use saved prices or invoice amounts; annual plans are shown per month. Open a subscription for its source." : "Only comparable tasks and spend receive a validated rank." }
+            Column {
+                visible: root.selected !== null
+                width: parent.width
+                spacing: Style.space(8)
+                Label { text: "SUBSCRIPTION PRICE"; color: Commons.Color.accent; font.bold: true }
+                Label {
+                    width: parent.width
+                    color: root.secondary
+                    text: root.selected && root.selected.activity.price && root.selected.activity.price.basis
+                        ? root.selected.activity.price.basis + ' · ' + root.selected.activity.price.source
+                        : 'Enter the subscription fee in USD.'
+                }
+                Row {
+                    spacing: Style.space(8)
+                    TextField {
+                        id: priceInput
+                        objectName: "subscriptionPriceInput"
+                        width: Style.space(140)
+                        placeholderText: "USD amount"
+                        Accessible.name: "Subscription price in USD"
+                        onTextEdited: root.priceDirty = true
+                        onAccepted: root.savePriceEditor()
+                        color: Commons.Color.foreground
+                        placeholderTextColor: root.secondary
+                        selectionColor: Commons.Color.accent
+                        selectedTextColor: Commons.Color.background
+                        font.family: Style.font.family
+                        background: Rectangle {
+                            color: Commons.Color.background
+                            border.color: priceInput.activeFocus ? Commons.Color.accent : Commons.Color.muted
+                        }
+                    }
+                    Action {
+                        id: cycleInput
+                        objectName: "subscriptionCycleInput"
+                        property int currentIndex: 0
+                        title: currentIndex ? "Annual ↔" : "Monthly ↔"
+                        onActivated: { currentIndex = currentIndex ? 0 : 1; root.priceDirty = true }
+                    }
+                    Action {
+                        objectName: "subscriptionPriceSave"
+                        title: root.savingPrice ? 'Saving…' : 'Save price'
+                        onActivated: root.savePriceEditor()
+                    }
+                }
+                Label { width: parent.width; visible: root.priceStatus !== "" && root.priceError === ""; text: root.priceStatus; color: Commons.Color.accent }
+                Label { width: parent.width; visible: root.priceError !== ''; text: root.priceError; color: Commons.Color.urgent }
+            }
             Column {
                 width: parent.width
                 spacing: Style.space(6)
@@ -519,41 +570,6 @@ Rectangle {
                         text: modelData.name + "\n" + Model.quotaGroupDetail(modelData, root.nowMs)
                     }
                 }
-                Label { text: "SUBSCRIPTION PRICE"; color: Commons.Color.accent; font.bold: true }
-                Label {
-                    width: parent.width
-                    color: root.secondary
-                    text: root.selected && root.selected.activity.price ? root.selected.activity.price.basis + ' · ' + root.selected.activity.price.source : 'Enter your actual subscription fee to include this provider in the provisional comparison.'
-                }
-                Row {
-                    spacing: Style.space(8)
-                    TextField {
-                        id: priceInput
-                        objectName: "subscriptionPriceInput"
-                        width: Style.space(140)
-                        placeholderText: "USD amount"
-                        onTextEdited: root.priceDirty = true
-                        color: Commons.Color.foreground
-                        placeholderTextColor: root.secondary
-                        selectionColor: Commons.Color.accent
-                        selectedTextColor: Commons.Color.background
-                        font.family: Style.font.family
-                        background: Rectangle { color: Commons.Color.background; border.color: Commons.Color.muted }
-                    }
-                    Action {
-                        id: cycleInput
-                        objectName: "subscriptionCycleInput"
-                        property int currentIndex: 0
-                        title: currentIndex ? "Annual ↔" : "Monthly ↔"
-                        onActivated: { currentIndex = currentIndex ? 0 : 1; root.priceDirty = true }
-                    }
-                    Action {
-                        title: root.savingPrice ? 'Saving…' : 'Save actual fee'
-                        onActivated: root.savePriceEditor()
-                    }
-                }
-                Label { width: parent.width; visible: root.priceStatus !== "" && root.priceError === ""; text: root.priceStatus; color: Commons.Color.accent }
-                Label { width: parent.width; visible: root.priceError !== ''; text: root.priceError; color: Commons.Color.urgent }
                 Label {
                     width: parent.width
                     color: root.secondary
