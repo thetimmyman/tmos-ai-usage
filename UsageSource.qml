@@ -75,6 +75,7 @@ Item {
     property string rankingMode: ""
     property string cachedText: ""
     property bool savingPrice: priceWriter.running
+    property string priceFeedbackProvider: ""
     property string priceError: ""
     property string priceStatus: ""
     property var priceRequest: null
@@ -120,11 +121,13 @@ Item {
     }
 
     function savePrice(provider, amount, cycle) {
-        var n = Number(amount);
         if (priceWriter.running) return;
-        if (!String(amount).trim() || !isFinite(n) || n < 0) {
+        root.priceFeedbackProvider = provider;
+        var text = String(amount).trim().replace(/^\$\s*/, "");
+        var n = Number(text.replace(/,/g, ""));
+        if (!/^(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)$/.test(text) || !isFinite(n)) {
             root.priceStatus = "";
-            root.priceError = "Enter a nonnegative USD subscription amount."; return;
+            root.priceError = "Enter a USD amount such as 20 or 19.99."; return;
         }
         root.priceError = "";
         root.priceStatus = "";
