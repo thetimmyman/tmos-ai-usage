@@ -7,7 +7,7 @@ use tmos_ai_usage::stats::{secondary_history, stats_for};
 
 #[derive(Parser)]
 struct Args {
-    #[arg(value_parser = ["codex", "claude-code", "clinepass", "command-code", "opencode-go", "antigravity", "outcomes", "inbox"])]
+    #[arg(value_parser = ["codex", "claude-code", "clinepass", "command-code", "opencode-go", "antigravity", "outcomes", "inbox", "reports"])]
     provider: String,
     at: DateTime<Utc>,
     state: PathBuf,
@@ -24,6 +24,18 @@ fn main() -> Result<(), serde_json::Error> {
             std::process::exit(2);
         };
         return serde_json::to_writer(io::stdout().lock(), &history);
+    }
+    if args.provider == "reports" {
+        #[cfg(unix)]
+        if let Some(result) = tmos_ai_usage::reports::reconcile(&args.state) {
+            return match result {
+                tmos_ai_usage::reports::Publication::Current => Ok(()),
+                tmos_ai_usage::reports::Publication::Replace(rows) => {
+                    serde_json::to_writer(io::stdout().lock(), &rows)
+                }
+            };
+        }
+        std::process::exit(1);
     }
     if args.provider == "inbox" {
         #[cfg(unix)]

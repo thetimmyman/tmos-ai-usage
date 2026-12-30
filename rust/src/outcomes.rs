@@ -100,7 +100,7 @@ fn hex64(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn private(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn private(path: &Path) -> Option<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

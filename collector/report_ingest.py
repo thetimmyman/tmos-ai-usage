@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import time
 from request_log_import import import_file, summarize
@@ -40,7 +41,19 @@ def ingest(directory, inbox=None):
             raise ValueError('Invalid import index')
         if ledger_path.exists():
             # Repair summary even after interruption between ledger and summary publication.
-            atomic_json(summary_path, summarize(json.loads(ledger_path.read_text())))
+            if os.environ.get("TMOS_USAGE_NATIVE_STATS") == "1":
+                helper = Path(__file__).resolve().parents[1] / "bin" / "usage-stats"
+                try:
+                    output = subprocess.check_output(
+                        [helper, "reports", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), directory],
+                        stderr=subprocess.DEVNULL, timeout=45,
+                    )
+                except subprocess.SubprocessError as exc:
+                    raise ValueError("Request ledger projection unavailable") from exc
+                if output:
+                    atomic_json(summary_path, json.loads(output))
+            else:
+                atomic_json(summary_path, summarize(json.loads(ledger_path.read_text())))
         elif index:
             index = {k:v for k,v in index.items() if v == 'csv'}  # Missing ledger must be rebuilt from retained source files.
         if not (directory / 'console-summary.json').exists():
