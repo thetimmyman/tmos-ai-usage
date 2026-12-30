@@ -198,6 +198,77 @@ fn read_lock(directory: &Path) -> Option<File> {
     Some(lock)
 }
 
+/// The scheduled importer holds the ingest lock and has just published its
+/// index. Only take the shortcut if every file is accounted for. Otherwise
+/// let the importer classify missing, pending, rejected and interrupted files.
+pub fn stable_inbox(directory: &Path, now: DateTime<Utc>) -> Option<()> {
+    const MAX_FILES: usize = 1_000;
+    const MAX_FILE: u64 = 10 * 1024 * 1024;
+    const MAX_TOTAL: u64 = 100 * 1024 * 1024;
+    let index: Value = serde_json::from_slice(&private(
+        &directory.join("outcome-ingest-index.json"),
+    )?)
+    .ok()?;
+    if index["version"] != 1 || !index["cursor"].is_string() {
+        return None;
+    }
+    let rows = index["files"].as_object()?;
+    if rows.is_empty() || rows.len() > MAX_FILES {
+        return None;
+    }
+    let inbox = directory.join("outcome-events");
+    if !inbox.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let mut remaining = MAX_TOTAL;
+    let mut seen = 0;
+    for entry in inbox.read_dir().ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")) {
+            continue;
+        }
+        let name = path.file_name()?.to_str()?;
+        seen += 1;
+        if seen > rows.len() {
+            return None;
+        }
+        let row = rows.get(name)?;
+        if row["status"] != "complete" || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let limit = remaining.min(MAX_FILE);
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > limit {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        let read = file.take(limit + 1).read_to_end(&mut bytes).ok()? as u64;
+        if read == 0 || read > limit || read != meta.len() {
+            return None;
+        }
+        remaining -= read;
+        if row["sha256"].as_str()? != format!("{:x}", Sha256::digest(&bytes)) {
+            return None;
+        }
+        for line in bytes.split(|c| matches!(c, b'\r' | b'\n')) {
+            if !line.trim_ascii().is_empty() {
+                serde_json::from_slice::<Value>(line).ok()?;
+            }
+        }
+    }
+    if seen != rows.len() {
+        return None;
+    }
+    // Missing or invalid ledger evidence must still block publication.
+    summarize(directory, now).map(|_| ())
+}
+
 /// Return only counts and cohort names. A bad snapshot invalidates all rows,
 /// but a historical request affects only the providers whose tasks changed.
 pub fn summarize(directory: &Path, end: DateTime<Utc>) -> Option<Value> {

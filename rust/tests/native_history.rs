@@ -88,6 +88,9 @@ fn extra_claude_account_uses_its_own_root_and_reuses_the_shared_cache() {
     assert!(state.join("daily-alternate.json").is_file());
     assert!(!state.join("daily-claude-code.json").exists());
     let cache = state.join("stats-cache.json");
+    let encoded = fs::read(&cache).unwrap();
+    assert_eq!(encoded.iter().filter(|&&c| c == b'\n').count(), 1);
+    assert!(serde_json::from_slice::<Value>(&encoded).is_ok());
     let file = fs::File::open(&cache).unwrap();
     file.set_modified(std::time::UNIX_EPOCH).unwrap();
     let warm = collect();

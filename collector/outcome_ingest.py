@@ -176,6 +176,16 @@ def ingest(directory):
                 index['files'][path.name] = {'sha256': digest, 'status': 'rejected'}
                 index['cursor'] = path.name
         atomic_json(_index_path(directory), index)
+        if os.environ.get("TMOS_USAGE_NATIVE_STATS") == "1":
+            helper = Path(__file__).resolve().parents[1] / "bin" / "usage-stats"
+            try:
+                subprocess.run(
+                    [helper, "inbox", datetime.now(timezone.utc).isoformat(), directory],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=45,
+                )
+                return result
+            except (OSError, subprocess.SubprocessError):
+                pass
         pending, rejected = _unresolved(directory, index, files)
         result['pending_files'] = pending
         result['rejected_files'] = rejected

@@ -536,7 +536,7 @@ pub fn load_stats_cache(state_dir: &Path) -> Value {
 
 pub fn save_stats_cache(cache: &Value, state_dir: &Path) {
     let path = stats_cache_path(state_dir);
-    let _ = write_cache_atomic(cache, &path);
+    let _ = crate::schema::write_private_json_atomic(cache, &path);
 }
 
 pub type SiblingsFn<'a> = &'a dyn Fn(&Path) -> Vec<PathBuf>;
