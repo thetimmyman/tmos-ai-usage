@@ -395,6 +395,20 @@ con.close()
     assert_eq!(s2["scan"]["files_scanned"], 0);
     assert_eq!(s2["scan"]["files_cached"], 1);
     assert_eq!(s2["totals"]["tokens"], 190);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_usage-stats"))
+        .env("HOME", tmp.path())
+        .env("OPENCODE_DB", &db_path)
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .args(["opencode-go", &now.to_rfc3339()])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    let native: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(native["totals"], s2["totals"]);
+    assert_eq!(native["scan"]["files_cached"], 1);
 }
 
 #[test]
