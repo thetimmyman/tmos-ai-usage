@@ -825,6 +825,8 @@ pub fn scan_claude_stats(
 
 // ------------------------------------------------------------------ Codex
 
+mod archive_limits;
+
 #[derive(Debug)]
 pub enum CodexReadError {
     DecodeLimit,
@@ -1046,11 +1048,13 @@ pub fn scan_codex_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Pat
         }
     }
 
+    let mut limits =
+        archive_limits::ArchiveLimits::load(state_dir, now.timestamp().div_euclid(86_400));
     let mut failures: BTreeMap<&'static str, usize> = BTreeMap::new();
     let (parts, scan) = scan_transcripts(
         &base,
         now,
-        |path, when| match codex_contribution(path, when) {
+        |path, when| match limits.read(path, || codex_contribution(path, when)) {
             Ok(c) => c,
             Err(err) => {
                 let reason = match err {
@@ -1071,6 +1075,7 @@ pub fn scan_codex_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Pat
         None,
         Some(files),
     );
+    limits.save();
     let mut stats = absorb(&parts, now);
     stats.source = "~/.codex/sessions".to_string();
     stats.scan = scan;
