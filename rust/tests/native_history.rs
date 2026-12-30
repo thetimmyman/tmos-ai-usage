@@ -67,7 +67,7 @@ fn extra_claude_account_uses_its_own_root_and_reuses_the_shared_cache() {
             .env("TZ", "UTC")
             .args([kind, "2026-02-10T15:00:00Z"])
             .arg(&state)
-            .args(["--account", id, "--projects"])
+            .args(["--account", id, "--root"])
             .arg(&projects)
             .output()
             .unwrap()

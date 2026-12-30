@@ -44,6 +44,36 @@ fn logs(home: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn secondary_daily_file_never_replaces_or_inherits_the_primary() {
+    let scratch = tempdir().unwrap();
+    let home = scratch.path();
+    let primary = logs(home);
+    write_export(&primary.join("transcript_full.jsonl"), AT, 100, 1_770_735_000);
+    assert_eq!(scan(home, AT)["totals"]["tokens"], 120);
+    let state = home.join("state");
+    let daily = state.join("daily-antigravity.json");
+    let before = fs::read(&daily).unwrap();
+    let root = home.join("extra/brain");
+    let other = root.join("id/.system_generated/logs");
+    fs::create_dir_all(&other).unwrap();
+    write_export(&other.join("transcript.jsonl"), AT, 11, 1_770_735_000);
+    let out = Command::new(env!("CARGO_BIN_EXE_usage-stats"))
+        .env("HOME", home)
+        .env("TZ", "UTC")
+        .args(["antigravity", AT])
+        .arg(&state)
+        .args(["--account", "second", "--root"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["totals"]["tokens"], 31);
+    assert!(state.join("daily-second.json").is_file());
+    assert_eq!(fs::read(&daily).unwrap(), before);
+}
+
+#[test]
 fn latest_step_beats_newer_file_and_exact_ties_keep_the_full_export() {
     let scratch = tempdir().unwrap();
     let home = scratch.path();

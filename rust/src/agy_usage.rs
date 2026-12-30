@@ -592,6 +592,15 @@ fn an_io_failure_discards_the_entire_export() {
 }
 
 pub fn scan_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Path) -> Value {
+    account_stats(now, root, state_dir, "antigravity")
+}
+
+pub(crate) fn account_stats(
+    now: DateTime<Utc>,
+    root: Option<&Path>,
+    state_dir: &Path,
+    provider: &str,
+) -> Value {
     let base = root
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".gemini/antigravity-cli/brain"));
@@ -671,7 +680,7 @@ pub fn scan_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Path) -> 
     };
     scanned.insert("files_partial".to_string(), json!(partial));
     stats.scan = scanned;
-    let mut result = stats.finish(now, "antigravity", state_dir, false);
+    let mut result = stats.finish(now, provider, state_dir, false);
     if result.get("available").and_then(|v| v.as_bool()) == Some(true) {
         let retained_days = result
             .get("scan")

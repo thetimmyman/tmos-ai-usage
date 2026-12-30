@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use std::{io, path::PathBuf};
-use tmos_ai_usage::stats::stats_for;
+use tmos_ai_usage::stats::{secondary_history, stats_for};
 
 #[derive(Parser)]
 struct Args {
@@ -11,10 +11,20 @@ struct Args {
     provider: String,
     at: DateTime<Utc>,
     state: PathBuf,
+    #[arg(long, requires = "root")]
+    account: Option<String>,
+    #[arg(long, requires = "account")]
+    root: Option<PathBuf>,
 }
 
 fn main() -> Result<(), serde_json::Error> {
     let args = Args::parse();
+    if let (Some(id), Some(root)) = (&args.account, &args.root) {
+        let Some(history) = secondary_history(&args.provider, id, root, args.at, &args.state) else {
+            std::process::exit(2);
+        };
+        return serde_json::to_writer(io::stdout().lock(), &history);
+    }
     if args.provider == "outcomes" {
         #[cfg(unix)]
         if let Some(rows) = tmos_ai_usage::outcomes::summarize(&args.state, args.at) {
