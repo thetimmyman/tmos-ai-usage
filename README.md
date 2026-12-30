@@ -105,9 +105,10 @@ install -m 755 rust/target/release/usage-stats bin/usage-stats
 ```
 
 The usual launcher picks up the executable on the next refresh. It reads
-Codex, Claude Code, Cline and Command Code histories under the existing
-collection lock. The full collector continues to assemble the quota, billing,
-X-Ray and outcome data. Removing the executable restores the built-in readers.
+Codex, Claude Code, Cline, Command Code, OpenCode Go and Antigravity histories
+under the collection lock. It also summarizes observed tasks from a single ledger
+snapshot. The full collector continues to assemble quota, billing and X-Ray data.
+Removing the executable restores the built-in readers.
 Rebuild the scanner when updating the plugin.
 
 Open the budget dropdown: the first visit opens the setup guide and initializes

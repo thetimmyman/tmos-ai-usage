@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -157,7 +157,7 @@ impl Lineage {
         }
         let mut parent = None;
         if let Ok(file) = File::open(path) {
-            let mut reader = BufReader::new(file);
+            let mut reader = BufReader::new(file).take(HEADER_MAX as u64 + 1);
             let mut buf = Vec::new();
             if let Ok(n) = reader.read_until(b'\n', &mut buf) {
                 if n > 0 && n <= HEADER_MAX {
@@ -229,8 +229,8 @@ impl Lineage {
         let mut ids = HashSet::new();
         if let Ok(file) = File::open(path) {
             let reader = BufReader::new(file);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) {
+            for line in reader.split(b'\n').map_while(Result::ok) {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) {
                     if obj.get("type").and_then(|v| v.as_str()) != Some("session") {
                         if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
                             ids.insert(id.to_string());
@@ -287,7 +287,7 @@ pub fn parse_pi_time(raw: &Value) -> Option<DateTime<Utc>> {
             let trimmed = s.trim();
             if !(trimmed.ends_with('Z')
                 || trimmed.contains('+')
-                || trimmed.len() > 19 && trimmed[19..].contains('-'))
+                || trimmed.get(19..).is_some_and(|s| s.contains('-')))
             {
                 return None;
             }
@@ -344,8 +344,8 @@ pub fn scan(root: Option<&Path>, now: Option<DateTime<Utc>>) -> HashMap<String, 
             continue;
         };
         let reader = BufReader::new(file);
-        for (index, line) in reader.lines().map_while(Result::ok).enumerate() {
-            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else {
+        for (index, line) in reader.split(b'\n').map_while(Result::ok).enumerate() {
+            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) else {
                 continue;
             };
             if row.get("type").and_then(|v| v.as_str()) == Some("session") {

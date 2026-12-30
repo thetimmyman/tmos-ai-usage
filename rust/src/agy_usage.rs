@@ -385,25 +385,23 @@ fn read_steps(path: &Path) -> Option<(BTreeMap<i64, StepInfo>, bool)> {
                 }
             }
         }
-        return Some((read_steps_loop(reader, &mut read_bytes), partial));
+        return Some((read_steps_loop(reader, &mut read_bytes)?, partial));
     }
 
     let reader = BufReader::new(file);
-    Some((read_steps_loop(reader, &mut read_bytes), partial))
+    Some((read_steps_loop(reader, &mut read_bytes)?, partial))
 }
 
-fn read_steps_loop(mut reader: BufReader<File>, read_bytes: &mut usize) -> BTreeMap<i64, StepInfo> {
+fn read_steps_loop(mut reader: impl BufRead, read_bytes: &mut usize) -> Option<BTreeMap<i64, StepInfo>> {
     let mut steps = BTreeMap::new();
     let mut buf = Vec::new();
     while *read_bytes < MAX_TRANSCRIPT {
         buf.clear();
-        let Ok(n) = reader
+        let n = reader
             .by_ref()
             .take((MAX_LINE + 1) as u64)
             .read_until(b'\n', &mut buf)
-        else {
-            break;
-        };
+            .ok()?;
         if n == 0 {
             break;
         }
@@ -416,7 +414,8 @@ fn read_steps_loop(mut reader: BufReader<File>, read_bytes: &mut usize) -> BTree
                     .take((MAX_LINE + 1) as u64)
                     .read_until(b'\n', &mut buf)
                 {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => return None,
                     Ok(m) => *read_bytes += m,
                 }
             }
@@ -460,7 +459,7 @@ fn read_steps_loop(mut reader: BufReader<File>, read_bytes: &mut usize) -> BTree
             },
         );
     }
-    steps
+    Some(steps)
 }
 
 fn merge_exports(exports: &[(BTreeMap<i64, StepInfo>, f64)]) -> BTreeMap<i64, StepInfo> {
@@ -474,17 +473,19 @@ fn merge_exports(exports: &[(BTreeMap<i64, StepInfo>, f64)]) -> BTreeMap<i64, St
             })
         });
         if diverged {
-            let best = exports.iter().max_by(|(a_steps, a_mtime), (b_steps, b_mtime)| {
+            // max_by keeps the last equal element. The full export comes first
+            // on disk and must win if step counts, timestamps and mtimes tie.
+            let best = exports.iter().rev().max_by(|(a_steps, a_mtime), (b_steps, b_mtime)| {
                 let a_newest = a_steps
                     .values()
                     .filter_map(|s| s.created_at.as_deref().and_then(parse_iso_str))
-                    .map(|dt| dt.timestamp_millis())
+                    .map(|dt| dt.timestamp_micros())
                     .max()
                     .unwrap_or(i64::MIN);
                 let b_newest = b_steps
                     .values()
                     .filter_map(|s| s.created_at.as_deref().and_then(parse_iso_str))
-                    .map(|dt| dt.timestamp_millis())
+                    .map(|dt| dt.timestamp_micros())
                     .max()
                     .unwrap_or(i64::MIN);
                 a_steps
@@ -527,6 +528,9 @@ fn agy_contribution(path: &Path, now: DateTime<Utc>) -> FileContribution {
                     .unwrap_or(f64::NEG_INFINITY);
                 exports.push((steps, mtime));
                 partial = partial || cut;
+            } else {
+                // A transient error cannot turn a truncated read into a cache hit.
+                cacheable = false;
             }
         }
     }
@@ -572,6 +576,19 @@ fn agy_contribution(path: &Path, now: DateTime<Utc>) -> FileContribution {
         cacheable,
         partial,
     }
+}
+
+#[test]
+fn an_io_failure_discards_the_entire_export() {
+    struct Interrupted;
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("input disappeared"))
+        }
+    }
+    let line = b"{\"status\":\"DONE\",\"step_index\":1}\n";
+    let input = BufReader::new(line.as_slice().chain(Interrupted));
+    assert!(read_steps_loop(input, &mut 0).is_none());
 }
 
 pub fn scan_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Path) -> Value {

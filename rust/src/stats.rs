@@ -614,11 +614,12 @@ where
     }
 
     let prefix = format!("{}/", base.to_string_lossy());
+    let before = owned_entries.len();
     owned_entries.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
-    if let Some(obj) = cache.as_object_mut() {
-        obj.insert("files".to_string(), Value::Object(owned_entries));
+    if scanned > 0 || before != owned_entries.len() {
+        cache["files"] = Value::Object(owned_entries);
+        save_stats_cache(&cache, state_dir);
     }
-    save_stats_cache(&cache, state_dir);
 
     let mut scan_map = Map::new();
     scan_map.insert("files_scanned".to_string(), json!(scanned));
@@ -1373,11 +1374,23 @@ fn opencode_model(payload: &Map<String, Value>) -> Option<&str> {
             return Some(m);
         }
     }
-    let mobj = payload.get("model").and_then(|v| v.as_object())?;
-    mobj.get("id")
-        .or_else(|| mobj.get("modelID"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+    let model = payload.get("model")?;
+    [Some(model), model.get("id"), model.get("modelID")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|s| !s.is_empty())
+}
+
+#[test]
+fn read_both_opencode_model_shapes() {
+    for row in [
+        json!({"model":"first"}),
+        json!({"model":{"id":"","modelID":"first"}}),
+        json!({"modelID":"first","model":{"id":"second"}}),
+    ] {
+        assert_eq!(opencode_model(row.as_object().unwrap()), Some("first"));
+    }
 }
 
 fn opencode_kind(msg_type: Option<&str>, role: Option<&str>) -> Option<&'static str> {
@@ -1392,16 +1405,15 @@ fn opencode_kind(msg_type: Option<&str>, role: Option<&str>) -> Option<&'static 
 
 fn opencode_count(
     stats: &mut StatsAccumulator,
-    rows: Vec<(String, i64, Option<String>, String)>,
-) {
+) -> impl FnMut(crate::sqlite::OpencodeMessageRow) + '_ {
     let mut current: Option<String> = None;
     let mut waiting: Vec<DateTime<Utc>> = Vec::new();
-    for (session, created_ms, msg_type, data) in rows {
+    move |(session, created_ms, msg_type, data)| {
         let Some(when) = from_epoch(&json!(created_ms), "ms") else {
-            continue;
+            return;
         };
         let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(&data) else {
-            continue;
+            return;
         };
         let kind = opencode_kind(
             msg_type.as_deref(),
@@ -1454,8 +1466,7 @@ pub fn opencode_contribution(path: &Path, now: DateTime<Utc>) -> Result<FileCont
 
     if tables.contains("session_message") {
         let sql = "SELECT session_id, time_created, type, data FROM session_message WHERE time_created >= ? AND time_created <= ? ORDER BY session_id, seq";
-        let rows = db.query_opencode_messages(sql, cutoff_ms, now_ms)?;
-        opencode_count(&mut stats, rows);
+        db.visit_opencode_messages(sql, cutoff_ms, now_ms, opencode_count(&mut stats))?;
         deferred = db.query_exists_after(
             "SELECT EXISTS (SELECT 1 FROM session_message WHERE time_created > ?)",
             now_ms,
@@ -1468,8 +1479,7 @@ pub fn opencode_contribution(path: &Path, now: DateTime<Utc>) -> Result<FileCont
         } else {
             "SELECT session_id, time_created, NULL, data FROM message WHERE time_created >= ? AND time_created <= ? ORDER BY session_id, time_created, id"
         };
-        let rows = db.query_opencode_messages(sql, cutoff_ms, now_ms)?;
-        opencode_count(&mut stats, rows);
+        db.visit_opencode_messages(sql, cutoff_ms, now_ms, opencode_count(&mut stats))?;
         deferred = deferred
             || db.query_exists_after(
                 "SELECT EXISTS (SELECT 1 FROM message WHERE time_created > ?)",
@@ -1538,11 +1548,11 @@ pub fn scan_opencode_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &
     } else {
         let raw = match opencode_contribution(&db, now) {
             Ok(c) => c,
-            Err(e) => {
+            Err(_) => {
                 return no_stats(
                     "~/.local/share/opencode/opencode.db",
                     json!({}),
-                    &format!("could not read OpenCode database: {e}"),
+                    "could not read OpenCode database",
                 );
             }
         };
@@ -1564,6 +1574,7 @@ pub fn scan_opencode_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &
         (contrib, sm)
     };
 
+    drop(cache);
     let mut parts = vec![contribution];
     let mut pi_included = false;
     if root.is_none() {
@@ -1701,6 +1712,7 @@ fn pi_usage(
     let total = u
         .get("totalTokens")
         .and_then(json_num)
+        .filter(|v| *v != 0.0)
         .unwrap_or(inp + out + cr + cw)
         .trunc() as i64;
     let bucket = TokenBucket {
@@ -1733,7 +1745,12 @@ fn pi_contribution(
 
     if let Ok(file) = File::open(path) {
         let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
+        for bytes in reader.split(b'\n') {
+            let Ok(bytes) = bytes else {
+                deferred = true;
+                break;
+            };
+            let line = String::from_utf8_lossy(&bytes);
             if line.trim().is_empty() {
                 continue;
             }
@@ -1801,6 +1818,7 @@ fn pi_contribution(
             }
             let Some(when) = row
                 .get("timestamp")
+                .filter(|v| !v.is_null() && v.as_str() != Some("") && v.as_i64() != Some(0))
                 .or_else(|| m.get("timestamp"))
                 .and_then(parse_pi_time)
             else {
@@ -1912,9 +1930,9 @@ pub fn scan_pi_transcripts(
 
     let mut cache = load_stats_cache(state_dir);
     let mut entries = cache
-        .get("files")
-        .and_then(|v| v.as_object())
-        .cloned()
+        .get_mut("files")
+        .and_then(Value::as_object_mut)
+        .map(std::mem::take)
         .unwrap_or_default();
 
     let cutoff = (now - Duration::days(STATS_DAYS)).timestamp() as f64;
@@ -1947,7 +1965,7 @@ pub fn scan_pi_transcripts(
                 && hit
                     .get("mtime")
                     .and_then(|v| v.as_f64())
-                    .is_some_and(|m| (m - mtime).abs() < 1e-6)
+                    .is_some_and(|m| m == mtime)
                 && hit.get("ancestors").and_then(|v| v.as_str()) == Some(signature.as_str())
         });
         if is_hit {
@@ -1975,11 +1993,12 @@ pub fn scan_pi_transcripts(
         scanned += 1;
     }
 
+    let before = entries.len();
     entries.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
-    if let Some(obj) = cache.as_object_mut() {
-        obj.insert("files".to_string(), Value::Object(entries));
+    if scanned > 0 || before != entries.len() {
+        cache["files"] = Value::Object(entries);
+        save_stats_cache(&cache, state_dir);
     }
-    save_stats_cache(&cache, state_dir);
 
     let mut scan_map = Map::new();
     scan_map.insert("files_scanned".to_string(), json!(scanned));
