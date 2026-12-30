@@ -28,6 +28,65 @@ fn private(path: &Path, value: &Value) {
 }
 
 #[test]
+fn stable_inbox_requires_complete_exports_and_a_valid_ledger() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let inbox = root.join("outcome-events");
+    fs::create_dir(&inbox).unwrap();
+    let file = inbox.join("batch.JSONL");
+    let index = root.join("outcome-ingest-index.json");
+    let ledger = root.join("outcome-ledger.json");
+    let raw = b"{\"id\":1}\r\n{\"id\":2}";
+    let write_index = |bytes: &[u8], status: &str| {
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        private(&index, &json!({"version":1,"cursor":"","files":{
+            "batch.JSONL":{"sha256":hash,"status":status}
+        }}));
+    };
+    let check = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_usage-stats"))
+            .args(["inbox", "2026-10-01T00:00:00Z"])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        output.status.success()
+    };
+    fs::write(&file, raw).unwrap();
+    write_index(raw, "complete");
+    assert!(!check());
+    private(&ledger, &json!({"schema_version":3,"events":{},"tasks":{}}));
+    assert!(check());
+    for state in ["pending", "rejected"] {
+        write_index(raw, state);
+        assert!(!check());
+    }
+    write_index(raw, "complete");
+    fs::write(&file, b"{\"id\":1}\r\n{\"id\":3}").unwrap();
+    assert!(!check());
+    fs::write(&file, b"bad\n").unwrap();
+    write_index(b"bad\n", "complete");
+    assert!(!check());
+    fs::write(&file, raw).unwrap();
+    write_index(raw, "complete");
+    let extra = inbox.join("new.jsonl");
+    fs::write(&extra, raw).unwrap();
+    assert!(!check());
+    fs::remove_file(extra).unwrap();
+    assert!(check());
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&ledger, &file).unwrap();
+    write_index(&fs::read(&ledger).unwrap(), "complete");
+    assert!(!check());
+    fs::remove_file(&file).unwrap();
+    assert!(!check());
+    fs::write(&file, raw).unwrap();
+    write_index(raw, "complete");
+    private(&ledger, &json!({"schema_version":3,"events":{"bad":"bad"},"tasks":{}}));
+    assert!(!check());
+}
+
+#[test]
 fn one_snapshot_separates_provider_windows_without_exporting_identifiers() {
     let tmp = tempfile::tempdir().unwrap();
     let start = "2026-09-01T00:00:00.000123Z";
