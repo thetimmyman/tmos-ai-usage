@@ -2,6 +2,8 @@ pub mod agy_usage;
 pub mod collectors;
 pub mod definitions;
 pub mod http_guard;
+#[cfg(unix)]
+pub mod outcomes;
 pub mod parsers;
 pub mod pi_activity;
 pub mod ranking;

@@ -24,7 +24,8 @@ def lines(*records):
 def parse(stream, **options):
     """One log read to its end: the parser accumulates, `finish()` answers."""
     parser = pilotdeck.PilotDeckLogParser(**options)
-    parser.read_stream(stream, label="inline")
+    with stream:
+        parser.read_stream(stream, label="inline")
     return parser, parser.finish()
 
 
@@ -1044,6 +1045,7 @@ class SqlProjectionTests(unittest.TestCase):
 
     def test_the_table_has_exactly_the_ledger_columns(self):
         connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
         connection.executescript("\n".join(self.schema))
         columns = {
             row[1] for row in connection.execute("PRAGMA table_info(pilotdeck_usage)")
@@ -1052,6 +1054,7 @@ class SqlProjectionTests(unittest.TestCase):
 
     def test_the_identity_is_the_primary_key(self):
         connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
         connection.executescript("\n".join(self.schema))
         keys = [
             row[1]
@@ -1071,6 +1074,7 @@ class SqlProjectionTests(unittest.TestCase):
             pilotdeck.import_file(ALPHA, ledger)
             records = json.loads(ledger.read_text())["records"]
         connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
         connection.executescript("\n".join(self.schema))
         for _ in range(2):
             connection.executemany(self.upsert, records)
