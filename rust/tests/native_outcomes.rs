@@ -123,6 +123,12 @@ fn verify_evidence_before_filtering_or_emitting_counts() {
     reused["tasks"]["e".repeat(64)]["validation_evidence"] = json!([digest]);
     private(&path, &reused);
     reject();
+    let mut altered = ledger.clone();
+    altered["tasks"]["e".repeat(64)]["status"] = json!({"pending":null});
+    private(&path, &altered);
+    reject();
+    private(&path, &json!([3, {}, {}]));
+    reject();
     private(&path, &ledger);
     fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
     reject();

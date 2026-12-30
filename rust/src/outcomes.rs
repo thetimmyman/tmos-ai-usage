@@ -26,15 +26,33 @@ struct Ledger {
     schema_version: u32,
     tasks: BTreeMap<String, Task>,
     events: BTreeMap<String, String>,
+    // Flatten keeps unknown fields compatible while requiring a JSON map.
+    // Default derived structs also accept positional arrays.
+    #[serde(flatten)]
+    _other: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 enum Status {
     Pending,
     Validated,
     Failed,
     Abandoned,
+}
+
+impl TryFrom<String> for Status {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        match name.as_str() {
+            "pending" => Ok(Self::Pending),
+            "validated" => Ok(Self::Validated),
+            "failed" => Ok(Self::Failed),
+            "abandoned" => Ok(Self::Abandoned),
+            _ => Err("unknown task status"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,6 +70,8 @@ struct Task {
     // task, must parse as an offset-aware instant.
     #[serde(default, rename = "finalized_at", deserialize_with = "finalized")]
     _finalized: (),
+    #[serde(flatten)]
+    _other: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 fn finalized<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
@@ -70,6 +90,8 @@ struct Receipt {
     attestation_sha256: String,
     #[serde(rename = "accepted_at")]
     _accepted: DateTime<Utc>,
+    #[serde(flatten)]
+    _other: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 fn hex64(s: &str) -> bool {
