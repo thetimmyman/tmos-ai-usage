@@ -2120,6 +2120,14 @@ def stats_for(
             "", {}, reason or NO_LOCAL_TRANSCRIPT.get(provider, "no local transcript")
         )
     try:
+        if os.environ.get("TMOS_USAGE_NATIVE_STATS") == "1" and provider in (
+            "codex", "claude-code", "command-code", "clinepass"
+        ):
+            helper = Path(__file__).resolve().parents[1] / "bin" / "usage-stats"
+            return json.loads(subprocess.check_output(
+                [helper, provider, (now or _now()).isoformat(), STATE_DIR],
+                stderr=subprocess.DEVNULL,
+            ))
         return scanner(now)
     except Exception as exc:  # a broken transcript must never take the run down
         return _no_stats(

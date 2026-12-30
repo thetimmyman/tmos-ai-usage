@@ -19,7 +19,8 @@ use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-pub const MAX_ROLLOUT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_ROLLOUT_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_ROLLOUT_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenBucket {
@@ -559,7 +560,7 @@ where
         .as_object_mut()
         .and_then(|o| o.get_mut("files"))
         .and_then(|f| f.as_object_mut());
-    let mut owned_entries = entries.cloned().unwrap_or_default();
+    let mut owned_entries = entries.map(std::mem::take).unwrap_or_default();
 
     let cutoff = (now - Duration::days(STATS_DAYS)).timestamp() as f64;
     let files = candidates.unwrap_or_else(|| recent_files(base, suffix, cutoff, include, None));
@@ -583,7 +584,7 @@ where
             let hit_mtime = hit.get("mtime").and_then(|v| v.as_f64());
             let hit_sig = hit.get("siblings").and_then(|v| v.as_str());
             hit_size == Some(size)
-                && hit_mtime.is_some_and(|m| (m - mtime).abs() < 1e-6)
+                && hit_mtime == Some(mtime)
                 && hit_sig == sig.as_deref()
         });
         if is_hit {
@@ -832,20 +833,33 @@ pub enum CodexReadError {
 }
 
 fn codex_rows_from_reader<R: BufRead>(
+    reader: R,
+    max_bytes: Option<usize>,
+    on_row: impl FnMut(Map<String, Value>),
+) -> Result<(), CodexReadError> {
+    read_rows(reader, max_bytes, MAX_ROLLOUT_LINE_BYTES, on_row)
+}
+
+fn read_rows<R: BufRead>(
     mut reader: R,
     max_bytes: Option<usize>,
+    max_line: usize,
     mut on_row: impl FnMut(Map<String, Value>),
 ) -> Result<(), CodexReadError> {
     let mut remaining = max_bytes.unwrap_or(usize::MAX);
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).map_err(|_| CodexReadError::Io)?;
+        // Detect an oversized unterminated record after one excess byte.
+        // Uncompressed sources retain their existing line semantics.
+        let limit = max_bytes.map_or(u64::MAX, |_| (remaining.min(max_line) + 1) as u64);
+        let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)
+            .map_err(|_| CodexReadError::Io)?;
         if n == 0 {
             break;
         }
         if max_bytes.is_some() {
-            if n > remaining {
+            if n > remaining || n > max_line {
                 return Err(CodexReadError::DecodeLimit);
             }
             remaining -= n;
@@ -995,11 +1009,11 @@ pub fn codex_contribution(path: &Path, _now: DateTime<Utc>) -> Result<FileContri
             Some(MAX_ROLLOUT_BYTES),
             process_row,
         );
-        let status = child.wait();
         if res.is_err() {
             let _ = child.kill();
-            res?;
         }
+        let status = child.wait();
+        res?;
         if !status.is_ok_and(|s| s.success()) {
             return Err(CodexReadError::Io);
         }
@@ -1982,5 +1996,21 @@ pub fn stats_for(
         "clinepass" => scan_cline_stats(now, None, state_dir),
         "antigravity" => agy_usage::scan_stats(now, None, state_dir),
         _ => no_stats("", json!({}), reason.unwrap_or("no local transcript")),
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn limits_include_newlines_and_unterminated_records() {
+        let scan = |data: &[u8], total, line| read_rows(data, Some(total), line, |_| {});
+        assert!(scan(b"{}\n{}", 5, 3).is_ok());
+        assert!(matches!(scan(b"{}\n{}", 4, 3), Err(CodexReadError::DecodeLimit)));
+        assert!(matches!(scan(b"{}\n", 5, 2), Err(CodexReadError::DecodeLimit)));
+        let mut data = &b"unterminated"[..];
+        assert!(matches!(read_rows(&mut data, Some(20), 3, |_| {}), Err(CodexReadError::DecodeLimit)));
+        assert_eq!(data, b"rminated");
     }
 }

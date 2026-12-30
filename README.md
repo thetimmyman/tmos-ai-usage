@@ -96,6 +96,20 @@ cache is `~/.local/state/tmos-ai-usage/usage.json`; the panel reads that file an
 network request of its own. `TMOS_USAGE_STATE_DIR` moves both halves if you want the state
 elsewhere.
 
+To run the native local history scanner, build it inside the plugin checkout
+with stable Rust and the SQLite development libraries installed.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release --bin usage-stats
+install -m 755 rust/target/release/usage-stats bin/usage-stats
+```
+
+The usual launcher picks up the executable on the next refresh. It reads
+Codex, Claude Code, Cline and Command Code histories under the existing
+collection lock. The full collector continues to assemble the quota, billing,
+X-Ray and outcome data. Removing the executable restores the built-in readers.
+Rebuild the scanner when updating the plugin.
+
 Open the budget dropdown: the first visit opens the setup guide and initializes
 private local folders. You can reopen it with **Set up AI Usage · start here**,
 or **Setup · providers and optional tracking** after finishing. The X-RAY header
