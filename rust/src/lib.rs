@@ -1,4 +1,6 @@
 pub mod agy_usage;
+#[cfg(unix)]
+pub mod cline;
 pub mod collectors;
 pub mod definitions;
 pub mod http_guard;

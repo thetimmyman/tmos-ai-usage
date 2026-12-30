@@ -42,7 +42,10 @@ def cline_report(c, key, base, max_pages=10, directory=None):
         return {'note': 'Provider did not return an account ID.'}
     if directory is not None:
         import cline_history
-        items, pages, exhausted, reason = cline_history.collect(c, key, base, user, max_pages, directory)
+        history = cline_history.collect(c, key, base, user, max_pages, directory)
+        if isinstance(history, dict):
+            return history
+        items, pages, exhausted, reason = history
     else:
         items, seen, cursors = [], set(), set()
         cursor = None

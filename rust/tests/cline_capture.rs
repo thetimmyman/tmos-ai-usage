@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
@@ -78,4 +79,39 @@ fn resume_without_replaying_or_exposing_records() {
     assert_eq!(report["models"][0]["name"], "other");
     assert_eq!(report["coverage"]["endpoint_exhausted"], true);
     assert_eq!(report["coverage"]["complete"], false);
+}
+
+#[test]
+fn reject_bad_scope_and_corrupt_checkpoints_before_fetching() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = "f".repeat(64);
+    let path = dir.path().join(format!("cline-history-{scope}.json"));
+    let bad = run(dir.path(), "../escape", vec![Value::Null]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty() && bad.stderr.is_empty());
+    let output = responses(run(dir.path(), &scope, vec![json!({"items":[]})]));
+    assert_eq!(output[1]["report"]["metrics"]["Input tokens"], Value::Null);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut state: Value = serde_json::from_slice(&bytes).unwrap();
+    state["records"]["0".repeat(64)] = json!({"aiModelName":"x","promptTokens":null,
+        "completionTokens":0,"cachedTokens":2,"costUsd":1,"extra":"private"});
+    let corrupt = serde_json::to_vec(&state).unwrap();
+    std::fs::write(&path, &corrupt).unwrap();
+    let bad = run(dir.path(), &scope, vec![Value::Null]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty() && bad.stderr.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+}
+
+#[test]
+fn never_advance_the_cursor_when_a_whole_page_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = "c".repeat(64);
+    let valid = json!({"items":[{"id":"a","promptTokens":4}],"nextToken":"retry"});
+    let invalid = json!({"items":[{"id":"b"}, {"id":""}],"nextToken":"drop"});
+    let receipt = responses(run(dir.path(), &scope, vec![valid, invalid]));
+    assert_eq!(receipt[2]["report"]["coverage"]["stored_records"], 1);
+    assert_eq!(receipt[2]["report"]["collection"]["pages"], 1);
+    let next = responses(run(dir.path(), &scope, vec![Value::Null]));
+    assert_eq!(next[0], json!({"cursor":"retry"}));
 }
