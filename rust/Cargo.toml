@@ -1,5 +1,6 @@
 [package]
 name = "tmos-ai-usage"
+default-run = "tmos-ai-usage"
 version = "0.3.2"
 edition = "2021"
 description = "Rust port of tmos-ai-usage collector, local transcript scanners, and ranking engine"

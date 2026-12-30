@@ -2,4 +2,7 @@
 set -euo pipefail
 # The shell needs the report, billing and outcome projections in the full collector.
 here="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
+if [[ -x "$here/bin/usage-stats" ]]; then
+    export TMOS_USAGE_NATIVE_STATS=1
+fi
 exec python3 "$here/collector/usage_collector.py" "$@"
