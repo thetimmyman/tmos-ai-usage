@@ -2107,7 +2107,8 @@ NO_LOCAL_TRANSCRIPT: dict[str, str] = {}
 
 
 def stats_for(
-    provider: str, now: datetime | None = None, reason: str | None = None
+    provider: str, now: datetime | None = None, reason: str | None = None,
+    *, account: str | None = None, root: Path | None = None,
 ) -> dict:
     """Local history for one provider, or an explicit "none" that names the reason.
 
@@ -2124,8 +2125,9 @@ def stats_for(
             "codex", "claude-code", "command-code", "clinepass", "opencode-go", "antigravity"
         ):
             helper = Path(__file__).resolve().parents[1] / "bin" / "usage-stats"
+            extra = ["--account", account, "--root", root] if account is not None else []
             return json.loads(subprocess.check_output(
-                [helper, provider, (now or _now()).isoformat(), STATE_DIR],
+                [helper, provider, (now or _now()).isoformat(), STATE_DIR, *extra],
                 stderr=subprocess.DEVNULL,
             ))
         return scanner(now)
@@ -3764,6 +3766,13 @@ def _collect_extra_account(
     row["elapsed_ms"] = _int((time.monotonic() - started) * 1000)
     if not local_stats:
         row["stats"] = _no_stats("", {}, "local scan skipped (--no-stats)")
+    elif os.environ.get("TMOS_USAGE_NATIVE_STATS") == "1" and (
+        acct_type == "claude-code" or spec.get("brain_dir")
+    ):
+        row["stats"] = stats_for(
+            acct_type, now, account=acct_id,
+            root=spec["config_dir"] / "projects" if acct_type == "claude-code" else spec["brain_dir"],
+        )
     elif acct_type == "claude-code":
         row["stats"] = scan_claude_stats(
             now,

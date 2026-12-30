@@ -824,6 +824,29 @@ pub fn scan_claude_stats(
     stats.finish(now, provider, state_dir, false)
 }
 
+/// An explicit root excludes the primary user's history and shared Pi sessions.
+pub fn secondary_history(
+    kind: &str,
+    account: &str,
+    root: &Path,
+    now: DateTime<Utc>,
+    state_dir: &Path,
+) -> Option<Value> {
+    if !crate::collectors::is_extra_account_id(account) || root.as_os_str().is_empty() {
+        return None;
+    }
+    match kind {
+        "claude-code" => Some(scan_claude_stats(now, Some(root), state_dir, account)),
+        "antigravity" => Some(crate::agy_usage::account_stats(
+            now,
+            Some(root),
+            state_dir,
+            account,
+        )),
+        _ => None,
+    }
+}
+
 // ------------------------------------------------------------------ Codex
 
 mod archive_limits;

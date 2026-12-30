@@ -896,6 +896,10 @@ fn account_id_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,47}$").expect("valid regex"))
 }
 
+pub fn is_extra_account_id(id: &str) -> bool {
+    account_id_re().is_match(id) && !BUILTIN_IDS.contains(&id)
+}
+
 #[derive(Debug, Clone)]
 pub enum ExtraAccountKind {
     ClaudeCode {
@@ -941,7 +945,7 @@ pub fn load_extra_accounts(path: Option<&Path>) -> Vec<ExtraAccountSpec> {
         return Vec::new();
     };
 
-    let mut seen: HashSet<String> = BUILTIN_IDS.iter().map(|s| s.to_string()).collect();
+    let mut seen = HashSet::<String>::new();
     let mut valid = Vec::new();
     for item in entries.iter().take(32) {
         let Some(obj) = item.as_object() else {
@@ -950,7 +954,7 @@ pub fn load_extra_accounts(path: Option<&Path>) -> Vec<ExtraAccountSpec> {
         let Some(acct_id) = obj.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !account_id_re().is_match(acct_id) || seen.contains(acct_id) {
+        if !is_extra_account_id(acct_id) || seen.contains(acct_id) {
             continue;
         }
         let Some(acct_type) = obj.get("type").and_then(|v| v.as_str()) else {
@@ -1056,7 +1060,7 @@ pub fn collect_extra_account(
             ExtraAccountKind::Antigravity {
                 brain_dir: Some(bdir),
                 ..
-            } => agy_usage::scan_stats(now, Some(bdir), state_dir),
+            } => agy_usage::account_stats(now, Some(bdir), state_dir, &spec.id),
             ExtraAccountKind::Antigravity {
                 brain_dir: None, ..
             } => no_stats(
