@@ -27,6 +27,7 @@ extern "C" {
         z_vfs: *const c_char,
     ) -> c_int;
     fn sqlite3_close_v2(db: *mut Sqlite3) -> c_int;
+    fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
     fn sqlite3_prepare_v2(
         db: *mut Sqlite3,
         z_sql: *const c_char,
@@ -74,7 +75,12 @@ impl ReadOnlyDb {
             };
             return Err(msg);
         }
-        Ok(Self { db })
+        let handle = Self { db };
+        // Match the existing reader when OpenCode is briefly holding a lock.
+        if unsafe { sqlite3_busy_timeout(db, 5000) } != SQLITE_OK {
+            return Err(handle.errmsg());
+        }
+        Ok(handle)
     }
 
     fn errmsg(&self) -> String {
@@ -115,17 +121,17 @@ impl ReadOnlyDb {
         }
     }
 
-    /// Execute a query returning `(session_id, time_created, msg_type, data)` rows.
-    pub fn query_opencode_messages(
+    /// Consume messages in query order. Keep at most one raw payload in Rust.
+    pub fn visit_opencode_messages(
         &self,
         sql: &str,
         cutoff_ms: i64,
         now_ms: i64,
-    ) -> Result<Vec<OpencodeMessageRow>, String> {
+        mut visit: impl FnMut(OpencodeMessageRow),
+    ) -> Result<(), String> {
         let stmt = self.prepare(sql)?;
         stmt.bind_i64(1, cutoff_ms)?;
         stmt.bind_i64(2, now_ms)?;
-        let mut out = Vec::new();
         loop {
             let rc = unsafe { sqlite3_step(stmt.stmt) };
             if rc == SQLITE_ROW {
@@ -133,14 +139,14 @@ impl ReadOnlyDb {
                 let time_created = unsafe { sqlite3_column_int64(stmt.stmt, 1) };
                 let msg_type = stmt.col_str(2);
                 let data = stmt.col_str(3).unwrap_or_default();
-                out.push((session_id, time_created, msg_type, data));
+                visit((session_id, time_created, msg_type, data));
             } else if rc == SQLITE_DONE {
                 break;
             } else {
                 return Err(self.errmsg());
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn prepare(&self, sql: &str) -> Result<Stmt<'_>, String> {

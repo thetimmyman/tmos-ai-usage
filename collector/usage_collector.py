@@ -2121,7 +2121,7 @@ def stats_for(
         )
     try:
         if os.environ.get("TMOS_USAGE_NATIVE_STATS") == "1" and provider in (
-            "codex", "claude-code", "command-code", "clinepass"
+            "codex", "claude-code", "command-code", "clinepass", "opencode-go", "antigravity"
         ):
             helper = Path(__file__).resolve().parents[1] / "bin" / "usage-stats"
             return json.loads(subprocess.check_output(

@@ -7,7 +7,7 @@ use tmos_ai_usage::stats::stats_for;
 
 #[derive(Parser)]
 struct Args {
-    #[arg(value_parser = ["codex", "claude-code", "clinepass", "command-code", "outcomes"])]
+    #[arg(value_parser = ["codex", "claude-code", "clinepass", "command-code", "opencode-go", "antigravity", "outcomes"])]
     provider: String,
     at: DateTime<Utc>,
     state: PathBuf,
