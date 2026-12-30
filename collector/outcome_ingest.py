@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import outcome_ledger
 from contextlib import contextmanager
 from subscription_value import atomic_json
@@ -184,9 +185,26 @@ def ingest(directory):
 def attach(document, directory, now=None):
     now=now or datetime.now(timezone.utc)
     path=Path(directory)/'outcome-ledger.json'
+    native = None
+    if path.exists() and os.environ.get("TMOS_USAGE_NATIVE_STATS") == "1":
+        helper = Path(__file__).resolve().parents[1] / "bin" / "usage-stats"
+        try:
+            native = json.loads(subprocess.check_output(
+                [helper, "outcomes", now.isoformat(), directory],
+                stderr=subprocess.DEVNULL, timeout=45,
+            ))
+            if not isinstance(native, dict):
+                native = {}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            native = {}
     for row in document['providers']:
         row['outcomes']={'available':False,'coverage':{'complete':False},
                          'note':'No validated-task source connected for this subscription.'}
+        if native is not None:
+            row['outcomes'] = native.get(row['provider']) or {
+                'available':False, 'coverage':{'complete':False},
+                'note':'Outcome evidence unavailable or invalid; not ranked.'}
+            continue
         if not path.exists():continue
         try:
             summary=outcome_ledger.summarize_all(path,row['provider'],(now-timedelta(days=30)).isoformat(),now.isoformat())

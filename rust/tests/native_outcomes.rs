@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
@@ -72,4 +73,57 @@ fn one_snapshot_separates_provider_windows_without_exporting_identifiers() {
         fs::read(file).unwrap(),
         serde_json::to_vec(&ledger).unwrap()
     );
+}
+
+fn hash(raw: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(raw))
+}
+
+#[test]
+fn verify_evidence_before_filtering_or_emitting_counts() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("outcome-ledger.json");
+    let dir = root.join("outcome-ledger.json.evidence");
+    fs::create_dir(&dir).unwrap();
+    let item = json!({"schema_version":1, "task_id":"synthetic-task", "model_run_id":"synthetic-run",
+        "reviewer":"fixture","blocking_checks_passed":true,"semantic_acceptance":true,
+        "verification_sha256":"1".repeat(64),"attestation_sha256":"2".repeat(64),
+        "accepted_at":"2026-06-03T02:00:00Z"});
+    let digest = hash(serde_json::to_vec(&item).unwrap());
+    let evidence = dir.join(format!("{digest}.bin"));
+    let mut old = task("claude-code", "2026-06-01T00:00:00Z");
+    old["status"] = json!("validated");
+    old["validation_evidence"] = json!([digest]);
+    let ledger = json!({"schema_version":3,"events":{},"tasks":{
+        (hash("synthetic-task")):old, ("e".repeat(64)):task("codex","2026-09-10T12:00:00Z")
+    }});
+    private(&path, &ledger);
+    let reject = || {
+        let output = project(root);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    };
+    reject();
+    private(&evidence, &item);
+    assert!(project(root).status.success());
+    fs::set_permissions(&evidence, Permissions::from_mode(0o644)).unwrap();
+    reject();
+    private(&evidence, &json!({}));
+    reject();
+    let target = root.join("outside");
+    fs::rename(&evidence, &target).unwrap();
+    private(&target, &item);
+    symlink(&target, &evidence).unwrap();
+    reject();
+    fs::remove_file(&evidence).unwrap();
+    private(&evidence, &item);
+    let mut reused = ledger.clone();
+    reused["tasks"]["e".repeat(64)]["validation_evidence"] = json!([digest]);
+    private(&path, &reused);
+    reject();
+    private(&path, &ledger);
+    fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+    reject();
 }
