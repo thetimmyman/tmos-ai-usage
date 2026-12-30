@@ -20,7 +20,8 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Preserve the exact modification timestamps used by both cache readers.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
 ureq = "3"
