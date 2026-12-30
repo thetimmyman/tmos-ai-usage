@@ -107,7 +107,10 @@ install -m 755 rust/target/release/usage-stats bin/usage-stats
 The usual launcher picks up the executable on the next refresh. It reads
 Codex, Claude Code, Cline, Command Code, OpenCode Go and Antigravity histories
 under the collection lock. It also summarizes observed tasks from a single ledger
-snapshot. The full collector continues to assemble quota, billing and X-Ray data.
+snapshot. On refresh it checks the request ledger and returns a new summary
+only when the current file is missing, unreadable or stale. The collector
+keeps the prior summary when the private ledger cannot be read.
+The full collector continues to assemble quota, billing and X-Ray data.
 Removing the executable restores the built-in readers.
 Rebuild the scanner when updating the plugin.
 

@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{symlink, PermissionsExt},
     path::Path,
     process::{Command, Output},
 };
@@ -62,6 +62,7 @@ fn request_summary_matches_importer_and_detects_stale_publication() {
         assert!(!out.to_string().contains("absent-fixture"));
         assert_eq!(out["totals"]["validated_tasks"], Value::Null);
         fs::write(&published, reference.stdout).unwrap();
+        fs::set_permissions(&published, fs::Permissions::from_mode(0o600)).unwrap();
         let fresh = run(dir);
         assert!(fresh.status.success());
         assert!(fresh.stdout.is_empty());
@@ -84,6 +85,7 @@ fn invalid_ledgers_cannot_publish_or_expose_input() {
         "{",
     ] {
         fs::write(&ledger, bytes).unwrap();
+        fs::set_permissions(&ledger, fs::Permissions::from_mode(0o600)).unwrap();
         let result = run(root);
         assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty() && result.stderr.is_empty());

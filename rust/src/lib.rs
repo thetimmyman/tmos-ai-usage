@@ -7,6 +7,8 @@ pub mod outcomes;
 pub mod parsers;
 pub mod pi_activity;
 pub mod ranking;
+#[cfg(unix)]
+pub mod reports;
 pub mod schema;
 pub mod selftest;
 pub mod sqlite;
