@@ -33,6 +33,7 @@ fn stable_inbox_requires_complete_exports_and_a_valid_ledger() {
     let root = tmp.path();
     let inbox = root.join("outcome-events");
     fs::create_dir(&inbox).unwrap();
+    fs::write(inbox.join("unrelated"), b"ignore").unwrap();
     let file = inbox.join("batch.JSONL");
     let index = root.join("outcome-ingest-index.json");
     let ledger = root.join("outcome-ledger.json");
