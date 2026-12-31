@@ -21,14 +21,11 @@ libc = "0.2"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 # Preserve the exact modification timestamps used by both cache readers.
-serde_json = { version = "1.0", features = ["float_roundtrip"] }
+serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 tempfile = "3"
+thiserror = "2"
 ureq = "3"
 url = "2"
 walkdir = "2"
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = true

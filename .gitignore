@@ -1,5 +1,13 @@
+# Build output: scripts/build.sh puts the programs where the panel looks for them.
+/target/
+/rust/target/
+/.cargo-home/
+/bin/tmos-ai-usage
+/bin/tmos-ai-usage-setup
+/bin/pilotdeck-import
+/bin/built-from
+/integration/pi/pi-turn-writer
+# Left behind by older installs.
 __pycache__/
 *.pyc
-rust/target/
 /bin/usage-stats
-/integration/pi/pi-turn-writer

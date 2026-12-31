@@ -1,6 +1,6 @@
 use crate::schema::{
-    from_epoch, json_int, json_num, now_utc, parse_iso, record, round_2, scrub, unknown, window,
-    window_for_duration, window_order, Balance, QuotaGroup, Window,
+    add_duration_secs, from_epoch, json_int, json_num, now_utc, parse_iso, record, round_2, scrub,
+    unknown, window, window_for_duration, window_order, Balance, QuotaGroup, Window,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
@@ -191,9 +191,13 @@ pub fn parse_clinepass(
     }
     let name = plan
         .get("displayName")
-        .or_else(|| plan.get("name"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            plan.get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
         .map(scrub);
     record(
         "clinepass",
@@ -266,9 +270,7 @@ pub fn parse_command_code(
         }
     }
 
-    let sub = subscription_payload
-        .get("data")
-        .and_then(|v| v.as_object());
+    let sub = subscription_payload.get("data").and_then(|v| v.as_object());
     let (plan_name, plan_credits) =
         command_code_plan(sub.and_then(|s| s.get("planId")).and_then(|v| v.as_str()));
     let credits = credits_obj.get("credits").and_then(|v| v.as_object());
@@ -285,10 +287,7 @@ pub fn parse_command_code(
         .and_then(json_num)
         .unwrap_or(0.0);
     let remaining = monthly + purchased + free;
-    let is_active = sub
-        .and_then(|s| s.get("status"))
-        .and_then(|v| v.as_str())
-        == Some("active");
+    let is_active = sub.and_then(|s| s.get("status")).and_then(|v| v.as_str()) == Some("active");
 
     if let Some(pc) = plan_credits {
         if pc > 0.0 && is_active {
@@ -333,7 +332,7 @@ pub fn parse_command_code(
         monthly
     };
     let funded = allowance + prepaid;
-    if funded > 0.0 {
+    if funded > 0.0 && funded.is_finite() && remaining.is_finite() {
         let balance = Balance {
             remaining: round_2(remaining),
             funded: Some(round_2(funded)),
@@ -393,7 +392,12 @@ pub fn parse_claude_code(
 pub fn parse_codex(payload: &Value, now: Option<DateTime<Utc>>) -> Value {
     let now = now.unwrap_or_else(now_utc);
     let Some(obj) = payload.as_object() else {
-        return unknown("codex", "usage endpoint returned no object", "api", "unknown");
+        return unknown(
+            "codex",
+            "usage endpoint returned no object",
+            "api",
+            "unknown",
+        );
     };
     let Some(limit) = obj.get("rate_limit").and_then(|v| v.as_object()) else {
         return unknown(
@@ -424,7 +428,7 @@ pub fn parse_codex(payload: &Value, now: Option<DateTime<Utc>>) -> Value {
         let mut resets_at = win.get("reset_at").and_then(|v| from_epoch(v, "s"));
         if resets_at.is_none() {
             if let Some(after) = win.get("reset_after_seconds").and_then(json_num) {
-                resets_at = Some(now + Duration::milliseconds((after * 1000.0).round() as i64));
+                resets_at = add_duration_secs(now, after);
             }
         }
         rows.push(window(name, used, resets_at, now));
@@ -437,19 +441,12 @@ pub fn parse_codex(payload: &Value, now: Option<DateTime<Utc>>) -> Value {
             "unknown",
         );
     }
-    let plan = obj
-        .get("plan_type")
-        .and_then(|v| v.as_str())
-        .map(scrub);
+    let plan = obj.get("plan_type").and_then(|v| v.as_str()).map(scrub);
     record("codex", "ok", "api", plan, rows, "", Some(now))
 }
 
 /// Claude Code local fallback: token counts from transcripts within the last 5h.
-pub fn parse_claude_local(
-    entries: &[Value],
-    now: Option<DateTime<Utc>>,
-    provider: &str,
-) -> Value {
+pub fn parse_claude_local(entries: &[Value], now: Option<DateTime<Utc>>, provider: &str) -> Value {
     let now = now.unwrap_or_else(now_utc);
     let start = now - Duration::hours(5);
     let mut total: i64 = 0;
@@ -461,22 +458,26 @@ pub fn parse_claude_local(
         let tokens = obj.get("tokens").and_then(json_num);
         if let (Some(w), Some(t)) = (when, tokens) {
             if w >= start {
-                total += json_int(&json!(t));
+                total = total.saturating_add(json_int(&json!(t)));
             }
         }
     }
     let note = format!(
         "usage endpoint unreachable; local transcripts show ~{total} tokens in the last 5h — activity only, not a share of the account limit"
     );
-    record(provider, "estimate", "local", None, vec![], &note, Some(now))
+    record(
+        provider,
+        "estimate",
+        "local",
+        None,
+        vec![],
+        &note,
+        Some(now),
+    )
 }
 
 /// Official `agy -p /usage --output-format json` parser.
-pub fn parse_antigravity(
-    payload: &Value,
-    now: Option<DateTime<Utc>>,
-    provider: &str,
-) -> Value {
+pub fn parse_antigravity(payload: &Value, now: Option<DateTime<Utc>>, provider: &str) -> Value {
     let now = now.unwrap_or_else(now_utc);
     let is_success = payload.get("status").and_then(|v| v.as_str()) == Some("SUCCESS");
     let command = payload.get("command").and_then(|v| v.as_object());
@@ -484,7 +485,9 @@ pub fn parse_antigravity(
         .filter(|c| c.get("name").and_then(|v| v.as_str()) == Some("usage"))
         .and_then(|c| c.get("data"))
         .and_then(|v| v.as_object());
-    let groups = data.and_then(|d| d.get("groups")).and_then(|v| v.as_array());
+    let groups = data
+        .and_then(|d| d.get("groups"))
+        .and_then(|v| v.as_array());
 
     let mut parsed: Vec<QuotaGroup> = Vec::new();
     if is_success {

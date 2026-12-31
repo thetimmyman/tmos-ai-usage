@@ -6,12 +6,11 @@ use crate::parsers::{
 };
 use crate::pi_activity;
 use crate::schema::{
-    env_or_file_key, expand_tilde, from_epoch, home_dir, iso, json_num, now_utc, parse_iso,
-    read_json, record, scrub, token_fingerprint, unknown, window, write_private_json_atomic,
+    encode_path_segment, env_or_file_key, expand_tilde, from_epoch, home_dir, iso, json_num,
+    now_utc, parse_iso, read_json, record, scrub, token_fingerprint, unknown, window,
+    write_private_json_atomic,
 };
-use crate::stats::{
-    codex_local_rate_limits, file_mtime_secs, no_stats, scan_claude_stats,
-};
+use crate::stats::{codex_local_rate_limits, file_mtime_secs, no_stats, scan_claude_stats};
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -108,7 +107,7 @@ pub fn collect_opencode() -> Result<Value, HttpError> {
 
 // ------------------------------------------------------------------ ClinePass
 
-pub fn collect_clinepass() -> Result<Value, HttpError> {
+pub fn collect_clinepass_in(state_dir: Option<&Path>) -> Result<Value, HttpError> {
     let mut key = env_or_file_key("CLINE_API_KEY", &[expand_tilde("~/secrets/cline.env")]);
     if key.is_none() {
         if let Some(providers) = read_json(&expand_tilde("~/.cline/data/settings/providers.json")) {
@@ -130,8 +129,7 @@ pub fn collect_clinepass() -> Result<Value, HttpError> {
             "unauthenticated",
         ));
     };
-    let base =
-        env::var("CLINE_API_BASE").unwrap_or_else(|_| "https://api.cline.bot".to_string());
+    let base = env::var("CLINE_API_BASE").unwrap_or_else(|_| "https://api.cline.bot".to_string());
 
     if let Some(payload) = try_json(
         &format!("{base}/api/v1/users/me/plan/usage-limits"),
@@ -151,9 +149,13 @@ pub fn collect_clinepass() -> Result<Value, HttpError> {
                 if let Some(p) = plan_data.get("plan").and_then(|v| v.as_object()) {
                     if let Some(name) = p
                         .get("displayName")
-                        .or_else(|| p.get("name"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            p.get("name")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                        })
                     {
                         if let Some(obj) = out.as_object_mut() {
                             obj.insert("plan".to_string(), Value::String(scrub(name)));
@@ -177,21 +179,33 @@ pub fn collect_clinepass() -> Result<Value, HttpError> {
                     }
                 }
             }
+            #[cfg(unix)]
+            attach_cline_report(&mut out, &token, &base, state_dir);
             return Ok(out);
         }
     }
 
-    let plan_raw = http_json(&format!("{base}/api/v1/users/me/plan"), Some(&token), None, None)?;
+    let plan_raw = http_json(
+        &format!("{base}/api/v1/users/me/plan"),
+        Some(&token),
+        None,
+        None,
+    )?;
     let plan = plan_raw.get("data").unwrap_or(&plan_raw);
     let me_raw = http_json(&format!("{base}/api/v1/users/me"), Some(&token), None, None)?;
     let me = me_raw.get("data").unwrap_or(&me_raw);
-    let user_id = me.get("id").and_then(|v| v.as_str());
+    let user_id = match me.get("id") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
 
     let mut items: Vec<Value> = Vec::new();
     let mut truncated = false;
     if let Some(uid) = user_id {
+        let encoded_uid = encode_path_segment(&uid);
         let cutoff = now_utc() - Duration::days(30);
-        let mut url = format!("{base}/api/v1/users/{uid}/usages?limit=100");
+        let mut url = format!("{base}/api/v1/users/{encoded_uid}/usages?limit=100");
         for page in 0..25 {
             let payload = http_json(&url, Some(&token), None, None)?;
             let data = payload.get("data").unwrap_or(&payload);
@@ -210,14 +224,17 @@ pub fn collect_clinepass() -> Result<Value, HttpError> {
                 .get("nextToken")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
-            if is_empty || next_token.is_none() || oldest.is_some_and(|o| o < cutoff) {
+            if is_empty || oldest.is_some_and(|o| o < cutoff) {
                 break;
             }
+            let Some(cursor) = next_token else {
+                break;
+            };
             let encoded = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("limit", "100")
-                .append_pair("cursor", next_token.unwrap())
+                .append_pair("cursor", cursor)
                 .finish();
-            url = format!("{base}/api/v1/users/{uid}/usages?{encoded}");
+            url = format!("{base}/api/v1/users/{encoded_uid}/usages?{encoded}");
             if page == 24 {
                 truncated = true;
             }
@@ -242,6 +259,25 @@ pub fn collect_clinepass() -> Result<Value, HttpError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(unix)]
+fn attach_cline_report(row: &mut Value, token: &str, base: &str, state_dir: Option<&Path>) {
+    let fetcher = crate::report::HttpFetcher::default();
+    let report = match crate::report::provider::cline_report(
+        &fetcher,
+        token,
+        base,
+        10,
+        state_dir,
+        now_utc(),
+    ) {
+        Ok(rep) => rep,
+        Err(_) => json!({"note": "Cline detailed report unavailable; quota reading retained."}),
+    };
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("report".to_string(), report);
+    }
 }
 
 // ------------------------------------------------------------------ Command Code
@@ -295,15 +331,23 @@ pub fn collect_command_code() -> Result<Value, HttpError> {
     let mut accepted: Option<(String, Value)> = None;
 
     for (source, key) in command_code_credentials() {
-        match http_json(&format!("{base}/alpha/billing/credits"), Some(&key), None, None) {
+        match http_json(
+            &format!("{base}/alpha/billing/credits"),
+            Some(&key),
+            None,
+            None,
+        ) {
             Ok(credits) => {
                 accepted = Some((key, credits));
                 break;
             }
-            Err(HttpError::HttpStatus { code: 401 | 403, .. }) => {
+            Err(HttpError::HttpStatus {
+                code: code @ (401 | 403),
+                ..
+            }) => {
                 rejected.push(source);
                 if first_status.is_none() {
-                    first_status = Some(401);
+                    first_status = Some(code);
                 }
             }
             Err(e) => return Err(e),
@@ -329,7 +373,27 @@ pub fn collect_command_code() -> Result<Value, HttpError> {
         None,
         None,
     )?;
-    Ok(parse_command_code(&credits, &subscription, None))
+    let mut out = parse_command_code(&credits, &subscription, None);
+    #[cfg(unix)]
+    {
+        let fetcher = crate::report::HttpFetcher::default();
+        let report = match crate::report::provider::command_report(
+            &fetcher,
+            &key,
+            &base,
+            &subscription,
+            now_utc(),
+        ) {
+            Ok(rep) => rep,
+            Err(_) => {
+                json!({"note": "Command Code detailed report unavailable; quota reading retained."})
+            }
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("report".to_string(), report);
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ Claude Code
@@ -421,9 +485,10 @@ fn claude_local_entries(now: DateTime<Utc>, projects_root: Option<&Path>) -> Vec
 
     let mut entries = Vec::new();
     for (_, path) in files {
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(raw) = fs::read(&path) else {
             continue;
         };
+        let text = String::from_utf8_lossy(&raw);
         let all_lines: Vec<&str> = text.lines().collect();
         let start = all_lines.len().saturating_sub(4000);
         for line in &all_lines[start..] {
@@ -471,8 +536,12 @@ fn claude_stale_reading(
             let Some(obj) = item.as_object() else {
                 continue;
             };
-            let resets_at = obj.get("resets_at").and_then(parse_iso)?;
-            let used = obj.get("used_pct").and_then(json_num)?;
+            let (Some(resets_at), Some(used)) = (
+                obj.get("resets_at").and_then(parse_iso),
+                obj.get("used_pct").and_then(json_num),
+            ) else {
+                continue;
+            };
             if resets_at <= now {
                 continue;
             }
@@ -485,10 +554,7 @@ fn claude_stale_reading(
         return None;
     }
     let age_min = ((now - observed).num_seconds() / 60).max(0);
-    let plan = last
-        .get("plan")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let plan = last.get("plan").and_then(|v| v.as_str()).map(String::from);
     let mut out = record(
         provider,
         "stale",
@@ -522,7 +588,9 @@ fn claude_fallback(
             );
             if let Some(obj) = local.as_object_mut() {
                 let prev = obj.get("note").and_then(|v| v.as_str()).unwrap_or("");
-                let activity = prev.strip_prefix("usage endpoint unreachable; ").unwrap_or(prev);
+                let activity = prev
+                    .strip_prefix("usage endpoint unreachable; ")
+                    .unwrap_or(prev);
                 obj.insert(
                     "note".to_string(),
                     Value::String(scrub(&format!("{reason}; {activity}"))),
@@ -708,8 +776,8 @@ pub fn collect_claude_code_with_fetcher(
         }
     }
 
-    let base = env::var("CLAUDE_API_BASE")
-        .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+    let base =
+        env::var("CLAUDE_API_BASE").unwrap_or_else(|_| "https://api.anthropic.com".to_string());
     gate.insert("last_call_at".to_string(), Value::String(iso(now)));
     let url = format!("{base}/api/oauth/usage");
     let mut hdrs = HashMap::new();
@@ -746,12 +814,7 @@ pub fn collect_claude_code_with_fetcher(
             ));
         }
         Err(err) => {
-            let err_kind = match err {
-                HttpError::Timeout(_) => "TimeoutError",
-                HttpError::InvalidJson(_) | HttpError::ResponseTooLarge(_) => "ValueError",
-                _ => "URLError",
-            };
-            let reason = format!("usage endpoint unreachable ({err_kind})");
+            let reason = format!("usage endpoint unreachable ({})", err.kind());
             gate.insert("last_failed".to_string(), Value::String(reason.clone()));
             save_claude_gate(&gate, state_dir, provider);
             return finish(claude_fallback(
@@ -845,14 +908,15 @@ pub fn collect_codex() -> Value {
         headers.insert("ChatGPT-Account-Id".to_string(), acct.to_string());
     }
 
-    match http_json(&format!("{base}/wham/usage"), Some(token), Some(&headers), None) {
+    match http_json(
+        &format!("{base}/wham/usage"),
+        Some(token),
+        Some(&headers),
+        None,
+    ) {
         Ok(payload) => parse_codex(&payload, None),
         Err(err) => {
-            let err_kind = match err {
-                HttpError::HttpStatus { .. } => "HTTPError",
-                HttpError::Timeout(_) => "TimeoutError",
-                _ => "URLError",
-            };
+            let err_kind = err.kind();
             let local = codex_local_rate_limits(now_utc(), None);
             let windows_arr = local
                 .get("windows")
@@ -1081,7 +1145,7 @@ pub fn run_builtin_collector(provider_id: &str, state_dir: &Path) -> Result<Valu
     match provider_id {
         "claude-code" => Ok(collect_claude_code(state_dir)),
         "codex" => Ok(collect_codex()),
-        "clinepass" => collect_clinepass(),
+        "clinepass" => collect_clinepass_in(Some(state_dir)),
         "command-code" => collect_command_code(),
         "opencode-go" => collect_opencode(),
         "antigravity" => Ok(agy_usage::collect(

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Build after updating: run `./scripts/build.sh` in the plugin folder.** Every program of the plugin is now written in Rust and Python is no longer needed. The build needs stable Rust and the SQLite development files. If you update without building, the panel keeps the last reading and says that the programs are older than the plugin version.
+- The state files keep their format: the previous version reads what this one writes, and the other way round.
+- Commands that used to start with `python3 collector/…` are now `bin/run-collector price`, `billing` and `import-requests`, `bin/pilotdeck-import`, and `tmos-ai-task` with `run`, `verify`, `accept`, `publish` and `review`. The SQL table definition for PilotDeck rows, which nothing used, is gone.
+- A provider now has 8 seconds in total to answer. Before, it had 8 seconds to start and another 8 to finish.
+- `tmos-ai-task` returns 137 instead of 247 when a command is killed (128 plus the signal number, as in a shell).
+- An event file with an unsupported event counts as rejected, no longer as waiting.
+- Times in event files must lie in the years 1 to 9999. A few rare notations are refused: week dates, `20260801T000000Z`, a comma before the fraction, and hours without minutes.
+- Two setups at the same time can no longer overwrite each other's result, and folders the plugin creates are private.
 - Read Command Code's quota with every credential the machine may hold — `$COMMAND_CODE_API_KEY`, `~/secrets/command-code.env`, the Command Code CLI's own login and Pi's `/login` — and pass over a credential the endpoint rejects (HTTP 401/403) for the next source, so a key Command Code retired in one store no longer hides a fresh sign-in in another. When every credential is rejected the row asks for `cmd login` and names the sources it read, never a key.
 - Import a PilotDeck driver log as its own usage source: one row per user turn with the tokens the gateway reported, one per sub-agent run, and one per upstream request the gateway did not report — the memory gate and indexer, session-title synthesis and judge calls that were missing from every token total. A hidden call is counted but not priced unless the driver labelled it with usage, a model is never inferred for it, re-importing a log adds nothing and retracts a judgement a grown log overturns, and a truncated log is refused with a named reason. The driver log and the egress log of a session are read in one import, because a request is only hidden relative to the turns recorded beside it; `--session-per-log` names each log of a capture that records no session id.
 - Read theme colours through the `Commons` alias (`Commons.Color.foreground`). Qt exposes its own `Color` value type, which shadows the bare name on current Omarchy, so every themed colour in the bar widget and panels was undefined and the text and borders fell back to Qt's defaults.

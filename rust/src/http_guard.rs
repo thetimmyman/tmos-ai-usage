@@ -5,33 +5,38 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 use url::Url;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum HttpError {
+    #[error("{0}")]
     InvalidScheme(String),
+    #[error("HTTP {code}")]
     HttpStatus {
         code: u16,
         retry_after: Option<String>,
     },
+    #[error("{0}")]
     ResponseTooLarge(String),
+    #[error("{0}")]
     Timeout(String),
+    #[error("{0}")]
     Network(String),
+    #[error("{0}")]
     InvalidJson(String),
 }
 
-impl std::fmt::Display for HttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl HttpError {
+    /// The short failure name a provider note shows: an answer that arrived but could not be used
+    /// is named apart from one that never arrived.
+    pub fn kind(&self) -> &'static str {
         match self {
-            HttpError::InvalidScheme(msg)
-            | HttpError::ResponseTooLarge(msg)
-            | HttpError::Timeout(msg)
-            | HttpError::Network(msg)
-            | HttpError::InvalidJson(msg) => write!(f, "{msg}"),
-            HttpError::HttpStatus { code, .. } => write!(f, "HTTP {code}"),
+            Self::HttpStatus { .. } => "HTTPError",
+            Self::Timeout(_) => "TimeoutError",
+            Self::ResponseTooLarge(_) => "ResponseTooLarge",
+            Self::InvalidScheme(_) | Self::InvalidJson(_) => "ValueError",
+            Self::Network(_) => "URLError",
         }
     }
 }
-
-impl std::error::Error for HttpError {}
 
 /// Credentialed GET: no redirects followed, body strictly bounded to `limit` bytes,
 /// total deadline enforced across connect, headers, and body read.
@@ -53,10 +58,16 @@ pub fn read_bounded(
         )));
     }
 
-    let timeout = Duration::from_secs_f64(timeout_s.max(0.05));
+    let safe_timeout = if timeout_s.is_finite() {
+        timeout_s.clamp(0.05, 86_400.0)
+    } else {
+        86_400.0
+    };
+    let timeout = Duration::from_secs_f64(safe_timeout);
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
+        .accept_encoding(ureq::config::AutoHeaderValue::None)
         .timeout_global(Some(timeout))
         .build();
     let agent: ureq::Agent = config.into();
@@ -68,10 +79,14 @@ pub fn read_bounded(
 
     let deadline = Instant::now() + timeout;
     let resp = req.call().map_err(|err| match err {
-        ureq::Error::Timeout(_) => HttpError::Timeout(format!(
-            "response body not complete within {timeout_s}s"
-        )),
-        other => HttpError::Network(other.to_string()),
+        ureq::Error::Timeout(_) => {
+            HttpError::Timeout(format!("response body not complete within {timeout_s}s"))
+        }
+        ureq::Error::HostNotFound => HttpError::Network("host not found".to_string()),
+        ureq::Error::ConnectionFailed => HttpError::Network("connection failed".to_string()),
+        ureq::Error::Tls(_) => HttpError::Network("TLS handshake failed".to_string()),
+        ureq::Error::Io(e) => HttpError::Network(e.kind().to_string()),
+        _ => HttpError::Network("request failed".to_string()),
     })?;
 
     let status = resp.status().as_u16();
@@ -92,8 +107,8 @@ pub fn read_bounded(
         .get("Content-Length")
         .and_then(|v| v.to_str().ok())
     {
-        if let Ok(declared) = cl.trim().parse::<usize>() {
-            if declared > limit {
+        if let Ok(declared) = cl.trim().parse::<u64>() {
+            if declared > limit as u64 {
                 return Err(HttpError::ResponseTooLarge(format!(
                     "response declared more than {limit} bytes; not read"
                 )));
@@ -101,7 +116,11 @@ pub fn read_bounded(
         }
     }
 
-    let mut reader = resp.into_body().into_reader();
+    let mut reader = resp
+        .into_body()
+        .into_with_config()
+        .limit((limit as u64).saturating_add(1))
+        .reader();
     let mut out = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -110,11 +129,19 @@ pub fn read_bounded(
                 "response body not complete within {timeout_s}s"
             )));
         }
-        let max_read = buf.len().min(limit + 1 - out.len());
-        match reader.read(&mut buf[..max_read]) {
+        let remaining = limit.saturating_add(1).saturating_sub(out.len());
+        let max_read = buf.len().min(remaining);
+        let Some(slice) = buf.get_mut(..max_read) else {
+            return Err(HttpError::ResponseTooLarge(format!(
+                "response exceeded {limit} bytes; not parsed"
+            )));
+        };
+        match reader.read(slice) {
             Ok(0) => break,
             Ok(n) => {
-                out.extend_from_slice(&buf[..n]);
+                if let Some(chunk) = buf.get(..n) {
+                    out.extend_from_slice(chunk);
+                }
                 if out.len() > limit {
                     return Err(HttpError::ResponseTooLarge(format!(
                         "response exceeded {limit} bytes; not parsed"
@@ -129,7 +156,26 @@ pub fn read_bounded(
                     "response body not complete within {timeout_s}s"
                 )));
             }
-            Err(e) => return Err(HttpError::Network(e.to_string())),
+            Err(e) => {
+                let exceeds = e
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+                    .is_some_and(|ue| matches!(ue, ureq::Error::BodyExceedsLimit(_)))
+                    || e.to_string().to_ascii_lowercase().contains("body exceeds");
+                if exceeds {
+                    return Err(HttpError::ResponseTooLarge(format!(
+                        "response exceeded {limit} bytes; not parsed"
+                    )));
+                }
+                if Instant::now() >= deadline
+                    || e.to_string().to_ascii_lowercase().contains("timeout")
+                {
+                    return Err(HttpError::Timeout(format!(
+                        "response body not complete within {timeout_s}s"
+                    )));
+                }
+                return Err(HttpError::Network(e.kind().to_string()));
+            }
         }
     }
     Ok(out)
@@ -153,6 +199,7 @@ pub fn http_json(
     }
     if let Some(extra) = extra_headers {
         for (k, v) in extra {
+            hdrs.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
             hdrs.insert(k.clone(), v.clone());
         }
     }
@@ -163,7 +210,7 @@ pub fn http_json(
         MAX_RESPONSE_BYTES,
     )?;
     serde_json::from_slice(&raw)
-        .map_err(|e| HttpError::InvalidJson(format!("response was not JSON: {e}")))
+        .map_err(|_| HttpError::InvalidJson("response was not JSON".to_string()))
 }
 
 /// Optional GET: returns None on any error instead of failing.

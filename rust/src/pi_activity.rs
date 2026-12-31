@@ -1,5 +1,7 @@
-use crate::schema::{display_path, expand_tilde, home_dir, now_utc, parse_iso_str, read_json};
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use crate::schema::{
+    display_path, epoch_seconds, expand_tilde, home_dir, now_utc, parse_utc_aware, read_json,
+};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -140,7 +142,13 @@ impl Lineage {
         }
         let names = by_name
             .into_iter()
-            .filter_map(|(k, mut v)| if v.len() == 1 { Some((k, v.remove(0))) } else { None })
+            .filter_map(|(k, mut v)| {
+                if v.len() == 1 {
+                    Some((k, v.remove(0)))
+                } else {
+                    None
+                }
+            })
             .collect();
         Self {
             files: map,
@@ -230,7 +238,9 @@ impl Lineage {
         if let Ok(file) = File::open(path) {
             let reader = BufReader::new(file);
             for line in reader.split(b'\n').map_while(Result::ok) {
-                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) {
+                if let Ok(Value::Object(obj)) =
+                    serde_json::from_str::<Value>(&String::from_utf8_lossy(&line))
+                {
                     if obj.get("type").and_then(|v| v.as_str()) != Some("session") {
                         if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
                             ids.insert(id.to_string());
@@ -272,27 +282,8 @@ pub fn with_ancestors(files: Vec<PathBuf>, candidates: &[PathBuf]) -> Vec<PathBu
 
 pub fn parse_pi_time(raw: &Value) -> Option<DateTime<Utc>> {
     match raw {
-        Value::Number(n) => {
-            let ms = n.as_f64()?;
-            if !ms.is_finite() {
-                return None;
-            }
-            let secs = ms / 1000.0;
-            let whole = secs.floor() as i64;
-            let nanos = ((secs - secs.floor()) * 1_000_000_000.0).round() as u32;
-            Utc.timestamp_opt(whole, nanos.min(999_999_999)).single()
-        }
-        Value::String(s) => {
-            // Pi timestamps must be timezone-aware when ISO strings.
-            let trimmed = s.trim();
-            if !(trimmed.ends_with('Z')
-                || trimmed.contains('+')
-                || trimmed.get(19..).is_some_and(|s| s.contains('-')))
-            {
-                return None;
-            }
-            parse_iso_str(trimmed)
-        }
+        Value::Number(n) => epoch_seconds(n.as_f64()? / 1000.0),
+        Value::String(s) => parse_utc_aware(s),
         _ => None,
     }
 }
@@ -345,7 +336,9 @@ pub fn scan(root: Option<&Path>, now: Option<DateTime<Utc>>) -> HashMap<String, 
         };
         let reader = BufReader::new(file);
         for (index, line) in reader.split(b'\n').map_while(Result::ok).enumerate() {
-            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) else {
+            let Ok(Value::Object(row)) =
+                serde_json::from_str::<Value>(&String::from_utf8_lossy(&line))
+            else {
                 continue;
             };
             if row.get("type").and_then(|v| v.as_str()) == Some("session") {
@@ -367,7 +360,14 @@ pub fn scan(root: Option<&Path>, now: Option<DateTime<Utc>>) -> HashMap<String, 
                     continue;
                 }
             }
-            let raw_ts = row.get("timestamp").or_else(|| m.get("timestamp"));
+            let raw_ts = row
+                .get("timestamp")
+                .filter(|v| {
+                    !matches!(v, Value::Null | Value::Bool(false))
+                        && v.as_str() != Some("")
+                        && v.as_f64() != Some(0.0)
+                })
+                .or_else(|| m.get("timestamp"));
             let Some(when) = raw_ts.and_then(parse_pi_time) else {
                 continue;
             };
@@ -377,6 +377,7 @@ pub fn scan(root: Option<&Path>, now: Option<DateTime<Utc>>) -> HashMap<String, 
                         let key_id = row
                             .get("id")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
                             .map(String::from)
                             .unwrap_or_else(|| index.to_string());
                         pending.push((session.clone(), key_id));

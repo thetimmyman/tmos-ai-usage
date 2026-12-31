@@ -3,8 +3,8 @@ use crate::schema::{
     expand_tilde, home_dir, parse_iso_str, read_json, sha256_hex, unknown, STATS_DAYS,
 };
 use crate::stats::{
-    absorb, file_mtime_secs, no_stats, pi_followed, pi_share, pi_source, scan_pi_transcripts,
-    scan_transcripts, FileContribution, StatsAccumulator, TokenBucket,
+    absorb, file_mtime_secs, merge_pi_stats, no_stats, pi_followed, pi_source, scan_transcripts,
+    FileContribution, StatsAccumulator, TokenBucket,
 };
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
@@ -56,48 +56,42 @@ fn version_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$").expect("valid regex"))
 }
 
+fn is_exec(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        crate::private_file::is_executable(path)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn which(bin: &str) -> Option<PathBuf> {
     let p = PathBuf::from(bin);
     if p.components().count() > 1 {
-        return if p.is_file() { Some(p) } else { None };
+        return is_exec(&p).then_some(p);
     }
     let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    env::split_paths(&path_var)
+        .map(|dir| dir.join(bin))
+        .find(|candidate| is_exec(candidate))
 }
 
 fn run_cli(binary: &Path, args: &[&str], timeout_s: u64) -> Result<(i32, Vec<u8>), CliError> {
+    let mut stdout_file = tempfile::tempfile().map_err(|_| CliError::Failed)?;
+    let mut stderr_file = tempfile::tempfile().map_err(|_| CliError::Failed)?;
+    let stdout_stdio = stdout_file.try_clone().map_err(|_| CliError::Failed)?;
+    let stderr_stdio = stderr_file.try_clone().map_err(|_| CliError::Failed)?;
+
     let mut child = Command::new(binary)
         .args(args)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(stdout_stdio))
+        .stderr(Stdio::from(stderr_stdio))
         .spawn()
         .map_err(|_| CliError::Unavailable)?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_OUTPUT as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
 
     let deadline = Instant::now() + StdDuration::from_secs(timeout_s);
     let status = loop {
@@ -113,18 +107,28 @@ fn run_cli(binary: &Path, args: &[&str], timeout_s: u64) -> Result<(i32, Vec<u8>
             }
             Err(_) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(CliError::Failed);
             }
         }
     };
 
-    let raw = stdout_thread.join().unwrap_or_default();
-    let diag = stderr_thread.join().unwrap_or_default();
+    let mut raw = Vec::new();
+    let _ = stdout_file.seek(SeekFrom::Start(0));
+    let _ = (&stdout_file)
+        .take((MAX_OUTPUT + 1) as u64)
+        .read_to_end(&mut raw);
     if raw.len() > MAX_OUTPUT {
         return Err(CliError::Oversized);
     }
+
     let code = status.code().unwrap_or(1);
     if code != 0 {
+        let mut diag = Vec::new();
+        let _ = stderr_file.seek(SeekFrom::Start(0));
+        let _ = (&stderr_file)
+            .take(MAX_OUTPUT as u64)
+            .read_to_end(&mut diag);
         let err_lower = String::from_utf8_lossy(&diag).to_ascii_lowercase();
         if err_lower.contains("authentication required")
             || err_lower.contains("unauthenticated")
@@ -140,14 +144,19 @@ fn run_cli(binary: &Path, args: &[&str], timeout_s: u64) -> Result<(i32, Vec<u8>
     Ok((code, raw))
 }
 
-fn prepare_log_file(path: Option<&Path>) -> (PathBuf, Option<tempfile::TempDir>) {
+fn prepare_log_file(path: Option<&Path>) -> Result<(PathBuf, Option<tempfile::TempDir>), CliError> {
     if let Some(p) = path {
+        #[cfg(unix)]
+        if let Some(parent) = p.parent() {
+            let _ = crate::private_file::ensure_private_dir(parent);
+        }
+        #[cfg(not(unix))]
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         #[cfg(unix)]
         let opened = {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -155,49 +164,57 @@ fn prepare_log_file(path: Option<&Path>) -> (PathBuf, Option<tempfile::TempDir>)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(p)
+                .and_then(|f| {
+                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    Ok(f)
+                })
         };
         #[cfg(not(unix))]
-        let opened = OpenOptions::new().write(true).create(true).truncate(true).open(p);
+        let opened = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(p);
         if opened.is_ok() {
-            return (p.to_path_buf(), None);
+            return Ok((p.to_path_buf(), None));
         }
     }
     let dir = tempfile::Builder::new()
         .prefix("tmos-agy-")
         .tempdir()
-        .expect("tempdir");
+        .map_err(|_| CliError::Failed)?;
     let log_path = dir.path().join(LOG_NAME);
-    (log_path, Some(dir))
+    Ok((log_path, Some(dir)))
+}
+
+fn default_agy_bin() -> Option<PathBuf> {
+    which("agy").or_else(|| {
+        let fb = home_dir().join(".local/bin/agy");
+        is_exec(&fb).then_some(fb)
+    })
 }
 
 pub fn cli_json(log_file: Option<&Path>, binary: Option<&str>) -> Result<Value, CliError> {
     let resolved: Option<PathBuf> = if let Some(b) = binary {
         let expanded = expand_tilde(b);
-        if expanded.is_file() {
+        if is_exec(&expanded) {
             Some(expanded)
         } else {
             which(b)
         }
-    } else if let Ok(env_bin) = env::var("TMOS_AGY_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                Some(p)
-            } else {
-                which(trimmed)
-            }
+    } else if let Some(trimmed) = env::var("TMOS_AGY_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(&trimmed);
+        if is_exec(&p) {
+            Some(p)
         } else {
-            which("agy").or_else(|| {
-                let fb = home_dir().join(".local/bin/agy");
-                fb.is_file().then_some(fb)
-            })
+            which(&trimmed)
         }
     } else {
-        which("agy").or_else(|| {
-            let fb = home_dir().join(".local/bin/agy");
-            fb.is_file().then_some(fb)
-        })
+        default_agy_bin()
     };
 
     let Some(bin_path) = resolved else {
@@ -210,15 +227,21 @@ pub fn cli_json(log_file: Option<&Path>, binary: Option<&str>) -> Result<Value, 
         return Err(CliError::OldVersion);
     };
     let parsed_ver = (
-        caps[1].parse::<u32>().unwrap_or(0),
-        caps[2].parse::<u32>().unwrap_or(0),
-        caps[3].parse::<u32>().unwrap_or(0),
+        caps.get(1)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(0),
+        caps.get(2)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(0),
+        caps.get(3)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(0),
     );
     if code != 0 || parsed_ver < MIN_VERSION {
         return Err(CliError::OldVersion);
     }
 
-    let (log_path, _guard) = prepare_log_file(log_file);
+    let (log_path, _guard) = prepare_log_file(log_file)?;
     let log_str = log_path.to_string_lossy().to_string();
     let (code, raw) = run_cli(
         &bin_path,
@@ -235,17 +258,22 @@ pub fn cli_json(log_file: Option<&Path>, binary: Option<&str>) -> Result<Value, 
         18,
     )?;
 
-    let payload: Value = serde_json::from_slice(&raw)
-        .map_err(|_| if code != 0 { CliError::Failed } else { CliError::InvalidJson })?;
+    let payload: Value = serde_json::from_slice(&raw).map_err(|_| {
+        if code != 0 {
+            CliError::Failed
+        } else {
+            CliError::InvalidJson
+        }
+    })?;
     if !payload.is_object() {
         return Err(CliError::InvalidJson);
     }
     if code != 0 || payload.get("status").and_then(|v| v.as_str()) != Some("SUCCESS") {
-        let err = payload
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let err = match payload.get("error") {
+            Some(Value::String(s)) => s.to_ascii_lowercase(),
+            Some(v) if !v.is_null() => v.to_string().to_ascii_lowercase(),
+            _ => String::new(),
+        };
         if err.contains("authentication")
             || err.contains("sign in")
             || err.contains("unauthenticated")
@@ -358,21 +386,28 @@ fn is_anchor(path: &Path) -> bool {
 }
 
 fn read_steps(path: &Path) -> Option<(BTreeMap<i64, StepInfo>, bool)> {
+    read_steps_with_limit(path, MAX_TRANSCRIPT)
+}
+
+fn read_steps_with_limit(
+    path: &Path,
+    max_transcript: usize,
+) -> Option<(BTreeMap<i64, StepInfo>, bool)> {
     let mut file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len() as usize;
     let mut partial = false;
     let mut read_bytes: usize = 0;
 
-    if size > MAX_TRANSCRIPT {
+    if size > max_transcript {
         partial = true;
-        let seek_pos = (size - MAX_TRANSCRIPT - 1) as u64;
+        let seek_pos = (size - max_transcript - 1) as u64;
         file.seek(SeekFrom::Start(seek_pos)).ok()?;
         let mut one = [0u8; 1];
         file.read_exact(&mut one).ok()?;
         let mut reader = BufReader::new(file);
         if one[0] != b'\n' {
             let mut skip = Vec::new();
-            while read_bytes < MAX_TRANSCRIPT {
+            while read_bytes < max_transcript {
                 skip.clear();
                 let n = reader
                     .by_ref()
@@ -385,17 +420,35 @@ fn read_steps(path: &Path) -> Option<(BTreeMap<i64, StepInfo>, bool)> {
                 }
             }
         }
-        return Some((read_steps_loop(reader, &mut read_bytes)?, partial));
+        return Some((
+            read_steps_loop_with_limit(reader, &mut read_bytes, max_transcript)?,
+            partial,
+        ));
     }
 
     let reader = BufReader::new(file);
-    Some((read_steps_loop(reader, &mut read_bytes)?, partial))
+    Some((
+        read_steps_loop_with_limit(reader, &mut read_bytes, max_transcript)?,
+        partial,
+    ))
 }
 
-fn read_steps_loop(mut reader: impl BufRead, read_bytes: &mut usize) -> Option<BTreeMap<i64, StepInfo>> {
+#[cfg(test)]
+fn read_steps_loop(
+    reader: impl BufRead,
+    read_bytes: &mut usize,
+) -> Option<BTreeMap<i64, StepInfo>> {
+    read_steps_loop_with_limit(reader, read_bytes, MAX_TRANSCRIPT)
+}
+
+fn read_steps_loop_with_limit(
+    mut reader: impl BufRead,
+    read_bytes: &mut usize,
+    max_transcript: usize,
+) -> Option<BTreeMap<i64, StepInfo>> {
     let mut steps = BTreeMap::new();
     let mut buf = Vec::new();
-    while *read_bytes < MAX_TRANSCRIPT {
+    while *read_bytes < max_transcript {
         buf.clear();
         let n = reader
             .by_ref()
@@ -407,7 +460,7 @@ fn read_steps_loop(mut reader: impl BufRead, read_bytes: &mut usize) -> Option<B
         }
         *read_bytes += n;
         if n > MAX_LINE {
-            while !buf.ends_with(b"\n") && *read_bytes < MAX_TRANSCRIPT {
+            while !buf.ends_with(b"\n") && *read_bytes < max_transcript {
                 buf.clear();
                 match reader
                     .by_ref()
@@ -437,14 +490,8 @@ fn read_steps_loop(mut reader: impl BufRead, read_bytes: &mut usize) -> Option<B
         if steps.contains_key(&step_idx) {
             continue;
         }
-        let input_tokens = row
-            .get("input_tokens")
-            .filter(|v| !v.is_boolean())
-            .and_then(|v| v.as_i64());
-        let output_tokens = row
-            .get("output_tokens")
-            .filter(|v| !v.is_boolean())
-            .and_then(|v| v.as_i64());
+        let input_tokens = row.get("input_tokens").and_then(Value::as_i64);
+        let output_tokens = row.get("output_tokens").and_then(Value::as_i64);
         steps.insert(
             step_idx,
             StepInfo {
@@ -475,29 +522,32 @@ fn merge_exports(exports: &[(BTreeMap<i64, StepInfo>, f64)]) -> BTreeMap<i64, St
         if diverged {
             // max_by keeps the last equal element. The full export comes first
             // on disk and must win if step counts, timestamps and mtimes tie.
-            let best = exports.iter().rev().max_by(|(a_steps, a_mtime), (b_steps, b_mtime)| {
-                let a_newest = a_steps
-                    .values()
-                    .filter_map(|s| s.created_at.as_deref().and_then(parse_iso_str))
-                    .map(|dt| dt.timestamp_micros())
-                    .max()
-                    .unwrap_or(i64::MIN);
-                let b_newest = b_steps
-                    .values()
-                    .filter_map(|s| s.created_at.as_deref().and_then(parse_iso_str))
-                    .map(|dt| dt.timestamp_micros())
-                    .max()
-                    .unwrap_or(i64::MIN);
-                a_steps
-                    .len()
-                    .cmp(&b_steps.len())
-                    .then_with(|| a_newest.cmp(&b_newest))
-                    .then_with(|| {
-                        a_mtime
-                            .partial_cmp(b_mtime)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            });
+            let best = exports
+                .iter()
+                .rev()
+                .max_by(|(a_steps, a_mtime), (b_steps, b_mtime)| {
+                    let a_newest = a_steps
+                        .values()
+                        .filter_map(|s| s.created_at.as_deref().and_then(parse_iso_str))
+                        .map(|dt| dt.timestamp_micros())
+                        .max()
+                        .unwrap_or(i64::MIN);
+                    let b_newest = b_steps
+                        .values()
+                        .filter_map(|s| s.created_at.as_deref().and_then(parse_iso_str))
+                        .map(|dt| dt.timestamp_micros())
+                        .max()
+                        .unwrap_or(i64::MIN);
+                    a_steps
+                        .len()
+                        .cmp(&b_steps.len())
+                        .then_with(|| a_newest.cmp(&b_newest))
+                        .then_with(|| {
+                            a_mtime
+                                .partial_cmp(b_mtime)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
             return best.map(|(s, _)| s.clone()).unwrap_or_default();
         }
         for (idx, step) in steps {
@@ -553,7 +603,7 @@ fn agy_contribution(path: &Path, now: DateTime<Utc>) -> FileContribution {
             (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
                 if let (Some(inp), Some(out)) = (step.input_tokens, step.output_tokens) {
                     if inp >= 0 && out >= 0 {
-                        let total = inp + out;
+                        let total = inp.saturating_add(out);
                         let bucket = TokenBucket {
                             input_tokens: inp,
                             output_tokens: out,
@@ -591,6 +641,69 @@ fn an_io_failure_discards_the_entire_export() {
     assert!(read_steps_loop(input, &mut 0).is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn oversized_transcript_counts_recent_tail_and_marks_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transcript_full.jsonl");
+    let mut lines = Vec::new();
+    lines.push(
+        json!({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "created_at": "2026-10-14T18:00:00Z"})
+            .to_string(),
+    );
+    for i in 1..60 {
+        lines.push(
+            json!({"step_index": i, "type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": "2026-10-14T18:00:00Z", "pad": "x".repeat(200)})
+                .to_string(),
+        );
+    }
+    lines.push(
+        json!({"step_index": 60, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "created_at": "2026-10-14T18:00:00Z"})
+            .to_string(),
+    );
+    lines.push(
+        json!({"step_index": 61, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "created_at": "2026-10-14T18:00:00Z", "input_tokens": 100, "output_tokens": 20})
+            .to_string(),
+    );
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    assert!(fs::metadata(&path).unwrap().len() > 8192);
+    let (steps, partial) = read_steps_with_limit(&path, 4096).unwrap();
+    assert!(partial);
+    assert!(!steps.contains_key(&0));
+    assert!(steps.contains_key(&60));
+    assert_eq!(steps.get(&61).and_then(|s| s.input_tokens), Some(100));
+    assert_eq!(steps.get(&61).and_then(|s| s.output_tokens), Some(20));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cli_enforces_timeout_oversize_and_unauthenticated_classification() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("slow-agy");
+    crate::test_exec::write_script(&slow, "#!/bin/sh\nsleep 3\n", 0o700);
+    assert_eq!(run_cli(&slow, &[], 1), Err(CliError::Timeout));
+
+    let big = dir.path().join("big-agy");
+    crate::test_exec::write_script(
+        &big,
+        &format!(
+            "#!/bin/sh\ndd if=/dev/zero bs={} count=1 2>/dev/null | tr '\\0' 'x'\n",
+            MAX_OUTPUT + 1
+        ),
+        0o700,
+    );
+    assert_eq!(run_cli(&big, &[], 5), Err(CliError::Oversized));
+
+    let unauth = dir.path().join("unauth-agy");
+    crate::test_exec::write_script(
+        &unauth,
+        "#!/bin/sh\necho 'authentication required PRIVATE_TOKEN' >&2\nexit 1\n",
+        0o700,
+    );
+    assert_eq!(run_cli(&unauth, &[], 5), Err(CliError::Unauthenticated));
+    assert!(!CliError::Unauthenticated.reason().contains("PRIVATE_TOKEN"));
+}
+
 pub fn scan_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Path) -> Value {
     account_stats(now, root, state_dir, "antigravity")
 }
@@ -616,9 +729,7 @@ pub(crate) fn account_stats(
         }
     }
 
-    let siblings_fn = |p: &Path| -> Vec<PathBuf> {
-        p.parent().map(exports_in).unwrap_or_default()
-    };
+    let siblings_fn = |p: &Path| -> Vec<PathBuf> { p.parent().map(exports_in).unwrap_or_default() };
     let (mut parts, mut scanned) = scan_transcripts(
         &base,
         now,
@@ -636,40 +747,14 @@ pub(crate) fn account_stats(
     let agy_active = !absorb(&parts, now).days.is_empty();
     let mut pi_included = false;
     if root.is_none() {
-        let (pi_parts, pi_scan) = scan_pi_transcripts("antigravity", now, state_dir, None);
-        if !pi_parts.is_empty() {
-            let share = pi_share(&pi_parts, now);
-            let pi_prompts = share.get("pi_prompts").and_then(|v| v.as_i64()).unwrap_or(0);
-            let pi_sessions = share
-                .get("pi_sessions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if pi_prompts > 0 || pi_sessions > 0 {
-                parts.extend(pi_parts);
-                let f_scanned = scanned
-                    .get("files_scanned")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    + pi_scan
-                        .get("files_scanned")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                let f_cached = scanned
-                    .get("files_cached")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    + pi_scan
-                        .get("files_cached")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                scanned.insert("files_scanned".to_string(), json!(f_scanned));
-                scanned.insert("files_cached".to_string(), json!(f_cached));
-                for (k, v) in share {
-                    scanned.insert(k, v);
-                }
-                pi_included = true;
-            }
-        }
+        pi_included = merge_pi_stats(
+            "antigravity",
+            now,
+            state_dir,
+            &mut parts,
+            &mut scanned,
+            true,
+        );
     }
 
     let mut stats = absorb(&parts, now);

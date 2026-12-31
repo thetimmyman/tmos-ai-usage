@@ -1,10 +1,9 @@
 use crate::agy_usage;
 use crate::pi_activity::{self, parse_pi_time, pi_alias, resolved_path_str, Lineage};
 use crate::schema::{
-    display_path, expand_tilde, from_epoch, home_dir, json_int, json_num, local_day,
-    parse_iso, read_json, scrub, window, window_for_duration, write_cache_atomic, DayRow,
-    ModelRow, StatsDocument, StatsTotals, LIMIT_SNAPSHOT_MAX_FILES, STATS_CACHE_VERSION,
-    STATS_DAYS,
+    display_path, expand_tilde, from_epoch, home_dir, json_int, json_num, local_day, parse_iso,
+    read_json, scrub, window, window_for_duration, DayRow, ModelRow, StatsDocument, StatsTotals,
+    LIMIT_SNAPSHOT_MAX_FILES, STATS_CACHE_VERSION, STATS_DAYS,
 };
 use crate::sqlite::ReadOnlyDb;
 use chrono::{DateTime, Duration, Local, Utc};
@@ -21,6 +20,47 @@ use walkdir::WalkDir;
 
 pub const MAX_ROLLOUT_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ROLLOUT_LINE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DAILY_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const UNREADABLE_HISTORY_NOTE: &str =
+    "Saved daily history could not be read; existing file left unchanged.";
+
+enum StoredDailyHistory {
+    Missing,
+    Valid(Map<String, Value>),
+    Unreadable,
+}
+
+fn load_daily_history(path: &Path) -> StoredDailyHistory {
+    #[cfg(unix)]
+    let raw = match crate::private_file::read_bounded(
+        path,
+        MAX_DAILY_HISTORY_BYTES,
+        crate::private_file::ReadMode::Regular,
+    ) {
+        Ok(bytes) => bytes,
+        Err(crate::private_file::PrivateFileError::NotFound) => return StoredDailyHistory::Missing,
+        Err(_) => return StoredDailyHistory::Unreadable,
+    };
+    #[cfg(not(unix))]
+    let raw = match fs::read(path) {
+        Ok(bytes) if bytes.len() <= MAX_DAILY_HISTORY_BYTES => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StoredDailyHistory::Missing,
+        _ => return StoredDailyHistory::Unreadable,
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw) else {
+        return StoredDailyHistory::Unreadable;
+    };
+    let valid_rows = obj.values().all(|row| {
+        row.as_object()
+            .and_then(|robj| robj.get("sessions"))
+            .and_then(|v| v.as_array())
+            .is_some()
+    });
+    if !valid_rows {
+        return StoredDailyHistory::Unreadable;
+    }
+    StoredDailyHistory::Valid(obj)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenBucket {
@@ -33,11 +73,15 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn add(&mut self, other: &TokenBucket) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.total_tokens += other.total_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
     }
 }
 
@@ -84,7 +128,8 @@ impl StatsAccumulator {
         if total <= 0 {
             return;
         }
-        self.day_mut(when, session).tokens += total;
+        let day = self.day_mut(when, session);
+        day.tokens = day.tokens.saturating_add(total);
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             self.models.entry(m.to_string()).or_default().add(bucket);
         }
@@ -104,8 +149,12 @@ impl StatsAccumulator {
         incomplete: bool,
     ) -> Value {
         let path = state_dir.join(format!("daily-{provider}.json"));
-        let stored_val = read_json(&path);
-        let stored_map = stored_val.as_ref().and_then(|v| v.as_object());
+        let stored = load_daily_history(&path);
+        let history_unreadable = matches!(stored, StoredDailyHistory::Unreadable);
+        let stored_obj = match stored {
+            StoredDailyHistory::Valid(obj) => Some(obj),
+            StoredDailyHistory::Missing | StoredDailyHistory::Unreadable => None,
+        };
 
         let calendar_day = now.with_timezone(&Local).date_naive();
         let today = calendar_day.format("%Y-%m-%d").to_string();
@@ -117,7 +166,7 @@ impl StatsAccumulator {
             .to_string();
 
         let mut history: BTreeMap<String, Value> = BTreeMap::new();
-        if let Some(obj) = stored_map {
+        if let Some(ref obj) = stored_obj {
             for (date, row) in obj {
                 if date.as_str() >= keep.as_str() && date.as_str() <= today.as_str() {
                     if let Some(robj) = row.as_object() {
@@ -164,10 +213,19 @@ impl StatsAccumulator {
             refreshed.insert(date.clone());
         }
 
-        let history_val = Value::Object(history.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-        let stored_cmp = stored_val.unwrap_or_else(|| json!({}));
+        let history_val = Value::Object(
+            history
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let stored_cmp = stored_obj.map(Value::Object).unwrap_or_else(|| json!({}));
         let mut write_failed = false;
-        if history_val != stored_cmp && write_cache_atomic(&history_val, &path).is_err() {
+        #[cfg(unix)]
+        if !history_unreadable
+            && history_val != stored_cmp
+            && crate::private_file::write_json_atomic(&path, &history_val, true).is_err()
+        {
             write_failed = true;
         }
 
@@ -180,7 +238,8 @@ impl StatsAccumulator {
             .filter(|date| !refreshed.contains(*date))
             .count();
         if retained > 0 {
-            self.scan.insert("retained_days".to_string(), json!(retained));
+            self.scan
+                .insert("retained_days".to_string(), json!(retained));
         }
 
         let mut union_sessions: HashSet<String> = HashSet::new();
@@ -218,6 +277,19 @@ impl StatsAccumulator {
                 );
             }
         }
+        if history_unreadable {
+            if let Some(obj) = result.as_object_mut() {
+                let prev = obj
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let combined = format!("{prev} {UNREADABLE_HISTORY_NOTE}")
+                    .trim()
+                    .to_string();
+                obj.insert("note".to_string(), Value::String(combined));
+            }
+        }
         if write_failed {
             if let Some(obj) = result.as_object_mut() {
                 let prev = obj
@@ -225,7 +297,9 @@ impl StatsAccumulator {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let combined = format!("{prev} Could not save daily rollups.").trim().to_string();
+                let combined = format!("{prev} Could not save daily rollups.")
+                    .trim()
+                    .to_string();
                 obj.insert("note".to_string(), Value::String(combined));
             }
         }
@@ -297,7 +371,11 @@ pub fn stats_document(
             total_tokens: b.total_tokens,
         })
         .collect();
-    model_rows.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
+    model_rows.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let today_key = local_day(now);
     let today_row = ordered
@@ -312,10 +390,17 @@ pub fn stats_document(
         });
     let recent_start = ordered.len().saturating_sub(7);
     let recent_days = ordered[recent_start..].to_vec();
-    let total_tokens: i64 = ordered.iter().map(|r| r.tokens).sum();
-    let total_prompts: i64 = ordered.iter().map(|r| r.prompts).sum();
-    let total_sessions: i64 =
-        sessions_total.unwrap_or_else(|| ordered.iter().map(|r| r.sessions).sum());
+    let total_tokens: i64 = ordered
+        .iter()
+        .fold(0i64, |acc, r| acc.saturating_add(r.tokens));
+    let total_prompts: i64 = ordered
+        .iter()
+        .fold(0i64, |acc, r| acc.saturating_add(r.prompts));
+    let total_sessions: i64 = sessions_total.unwrap_or_else(|| {
+        ordered
+            .iter()
+            .fold(0i64, |acc, r| acc.saturating_add(r.sessions))
+    });
     let active_days = ordered
         .iter()
         .filter(|r| r.tokens > 0 || r.prompts > 0)
@@ -416,10 +501,10 @@ pub fn absorb(parts: &[Value], now: DateTime<Utc>) -> StatsAccumulator {
                 }
                 let day = stats.days.entry(date.clone()).or_default();
                 if let Some(t) = row.get("tokens") {
-                    day.tokens += json_int(t);
+                    day.tokens = day.tokens.saturating_add(json_int(t));
                 }
                 if let Some(p) = row.get("prompts") {
-                    day.prompts += json_int(p);
+                    day.prompts = day.prompts.saturating_add(json_int(p));
                 }
                 if let Some(sessions) = row.get("sessions").and_then(|v| v.as_array()) {
                     for s in sessions {
@@ -433,12 +518,21 @@ pub fn absorb(parts: &[Value], now: DateTime<Utc>) -> StatsAccumulator {
         if let Some(models) = part.get("models").and_then(|v| v.as_object()) {
             for (model, bucket) in models {
                 let acc = stats.models.entry(model.clone()).or_default();
-                acc.input_tokens += bucket.get("input_tokens").map(json_int).unwrap_or(0);
-                acc.output_tokens += bucket.get("output_tokens").map(json_int).unwrap_or(0);
-                acc.cache_read_tokens += bucket.get("cache_read_tokens").map(json_int).unwrap_or(0);
-                acc.cache_write_tokens +=
-                    bucket.get("cache_write_tokens").map(json_int).unwrap_or(0);
-                acc.total_tokens += bucket.get("total_tokens").map(json_int).unwrap_or(0);
+                acc.input_tokens = acc
+                    .input_tokens
+                    .saturating_add(bucket.get("input_tokens").map(json_int).unwrap_or(0));
+                acc.output_tokens = acc
+                    .output_tokens
+                    .saturating_add(bucket.get("output_tokens").map(json_int).unwrap_or(0));
+                acc.cache_read_tokens = acc
+                    .cache_read_tokens
+                    .saturating_add(bucket.get("cache_read_tokens").map(json_int).unwrap_or(0));
+                acc.cache_write_tokens = acc
+                    .cache_write_tokens
+                    .saturating_add(bucket.get("cache_write_tokens").map(json_int).unwrap_or(0));
+                acc.total_tokens = acc
+                    .total_tokens
+                    .saturating_add(bucket.get("total_tokens").map(json_int).unwrap_or(0));
             }
         }
     }
@@ -465,10 +559,7 @@ pub fn stat_signature(paths: &[PathBuf]) -> String {
     paths
         .iter()
         .map(|p| {
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             match fs::metadata(p) {
                 Ok(meta) => format!("{name}:{}:{}", meta.len(), file_mtime_ns(&meta)),
                 Err(_) => format!("{name}:absent"),
@@ -583,9 +674,7 @@ where
             let hit_size = hit.get("size").and_then(|v| v.as_u64());
             let hit_mtime = hit.get("mtime").and_then(|v| v.as_f64());
             let hit_sig = hit.get("siblings").and_then(|v| v.as_str());
-            hit_size == Some(size)
-                && hit_mtime == Some(mtime)
-                && hit_sig == sig.as_deref()
+            hit_size == Some(size) && hit_mtime == Some(mtime) && hit_sig == sig.as_deref()
         });
         if is_hit {
             if let Some(hit) = owned_entries.get(&key) {
@@ -613,7 +702,9 @@ where
         scanned += 1;
     }
 
-    let prefix = format!("{}/", base.to_string_lossy());
+    let base_str = base.to_string_lossy();
+    let trimmed_base = base_str.trim_end_matches('/');
+    let prefix = format!("{trimmed_base}/");
     let before = owned_entries.len();
     owned_entries.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
     if scanned > 0 || before != owned_entries.len() {
@@ -665,7 +756,8 @@ pub fn claude_contribution(path: &Path, _now: DateTime<Utc>) -> FileContribution
 
     if let Ok(file) = File::open(path) {
         let reader = BufReader::new(file);
-        for (index, line) in reader.lines().map_while(Result::ok).enumerate() {
+        for (index, raw_line) in reader.split(b'\n').map_while(Result::ok).enumerate() {
+            let line = String::from_utf8_lossy(&raw_line);
             let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -699,10 +791,18 @@ pub fn claude_contribution(path: &Path, _now: DateTime<Utc>) -> FileContribution
                     };
                     let key = message
                         .get("id")
-                        .or_else(|| row.get("uuid"))
-                        .or_else(|| row.get("requestId"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            row.get("uuid")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            row.get("requestId")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                        })
                         .map(String::from)
                         .unwrap_or_else(|| format!("row:{index}"));
                     let model = message
@@ -858,14 +958,6 @@ pub enum CodexReadError {
     Io,
 }
 
-fn codex_rows_from_reader<R: BufRead>(
-    reader: R,
-    max_bytes: Option<usize>,
-    on_row: impl FnMut(Map<String, Value>),
-) -> Result<(), CodexReadError> {
-    read_rows(reader, max_bytes, MAX_ROLLOUT_LINE_BYTES, on_row)
-}
-
 fn read_rows<R: BufRead>(
     mut reader: R,
     max_bytes: Option<usize>,
@@ -879,7 +971,10 @@ fn read_rows<R: BufRead>(
         // Detect an oversized unterminated record after one excess byte.
         // Uncompressed sources retain their existing line semantics.
         let limit = max_bytes.map_or(u64::MAX, |_| (remaining.min(max_line) + 1) as u64);
-        let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)
+        let n = reader
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut buf)
             .map_err(|_| CodexReadError::Io)?;
         if n == 0 {
             break;
@@ -897,13 +992,15 @@ fn read_rows<R: BufRead>(
     Ok(())
 }
 
-pub fn codex_contribution(path: &Path, _now: DateTime<Utc>) -> Result<FileContribution, CodexReadError> {
+pub fn codex_contribution(
+    path: &Path,
+    _now: DateTime<Utc>,
+) -> Result<FileContribution, CodexReadError> {
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let session = file_name
-        .strip_suffix(".zst")
-        .unwrap_or(file_name)
+    let without_zst = file_name.strip_suffix(".zst").unwrap_or(file_name);
+    let session = without_zst
         .strip_suffix(".jsonl")
-        .unwrap_or(file_name)
+        .unwrap_or(without_zst)
         .to_string();
 
     let mut model: Option<String> = None;
@@ -921,12 +1018,18 @@ pub fn codex_contribution(path: &Path, _now: DateTime<Utc>) -> Result<FileContri
         let kind = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = row.get("payload").and_then(|v| v.as_object());
         if kind == "turn_context" {
-            if let Some(m) = payload.and_then(|p| p.get("model")).and_then(|v| v.as_str()) {
+            if let Some(m) = payload
+                .and_then(|p| p.get("model"))
+                .and_then(|v| v.as_str())
+            {
                 model = Some(m.to_string());
             }
             return;
         }
-        let add_usage = |target: &mut StatsAccumulator, when: DateTime<Utc>, usage: &Map<String, Value>, model: Option<&str>| {
+        let add_usage = |target: &mut StatsAccumulator,
+                         when: DateTime<Utc>,
+                         usage: &Map<String, Value>,
+                         model: Option<&str>| {
             let inp = usage.get("input_tokens").and_then(json_num).unwrap_or(0.0);
             let out = usage.get("output_tokens").and_then(json_num).unwrap_or(0.0);
             let cr = usage
@@ -1030,9 +1133,10 @@ pub fn codex_contribution(path: &Path, _now: DateTime<Utc>) -> Result<FileContri
                 }
             })?;
         let stdout = child.stdout.take().ok_or(CodexReadError::Io)?;
-        let res = codex_rows_from_reader(
+        let res = read_rows(
             BufReader::new(stdout.take((MAX_ROLLOUT_BYTES + 1) as u64)),
             Some(MAX_ROLLOUT_BYTES),
+            MAX_ROLLOUT_LINE_BYTES,
             process_row,
         );
         if res.is_err() {
@@ -1045,7 +1149,12 @@ pub fn codex_contribution(path: &Path, _now: DateTime<Utc>) -> Result<FileContri
         }
     } else {
         let file = File::open(path).map_err(|_| CodexReadError::Io)?;
-        codex_rows_from_reader(BufReader::new(file), None, process_row)?;
+        read_rows(
+            BufReader::new(file),
+            None,
+            MAX_ROLLOUT_LINE_BYTES,
+            process_row,
+        )?;
     }
 
     let chosen = if has_usage_records { canonical } else { legacy };
@@ -1083,7 +1192,9 @@ pub fn scan_codex_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Pat
             Err(err) => {
                 let reason = match err {
                     CodexReadError::DecodeLimit => "exceeded the decompression limit",
-                    CodexReadError::ZstdNotFound => "could not be decoded because zstd was not found",
+                    CodexReadError::ZstdNotFound => {
+                        "could not be decoded because zstd was not found"
+                    }
                     CodexReadError::Io => "could not be decoded",
                 };
                 *failures.entry(reason).or_insert(0) += 1;
@@ -1118,7 +1229,11 @@ pub fn scan_codex_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Pat
                 .to_string();
             obj.insert(
                 "note".to_string(),
-                Value::String(format!("Incomplete history: {detail}. {prev}").trim().to_string()),
+                Value::String(
+                    format!("Incomplete history: {detail}. {prev}")
+                        .trim()
+                        .to_string(),
+                ),
             );
             obj.insert("coverage_days".to_string(), json!(0));
         }
@@ -1146,12 +1261,19 @@ pub fn codex_local_rate_limits(now: DateTime<Utc>, root: Option<&Path>) -> Value
     let mut newest: Option<(DateTime<Utc>, Map<String, Value>)> = None;
     let mut newest_with_windows: Option<(DateTime<Utc>, Map<String, Value>)> = None;
 
-    for path in recent_files(&base, ".jsonl", cutoff, None, Some(LIMIT_SNAPSHOT_MAX_FILES)) {
+    for path in recent_files(
+        &base,
+        ".jsonl",
+        cutoff,
+        None,
+        Some(LIMIT_SNAPSHOT_MAX_FILES),
+    ) {
         let Ok(file) = File::open(&path) else {
             continue;
         };
         let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
+        for raw_line in reader.split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&raw_line);
             let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1193,10 +1315,7 @@ pub fn codex_local_rate_limits(now: DateTime<Utc>, root: Option<&Path>) -> Value
         let Some(used) = win.get("used_percent").and_then(json_num) else {
             continue;
         };
-        let mins = win
-            .get("window_minutes")
-            .and_then(json_num)
-            .unwrap_or(0.0);
+        let mins = win.get("window_minutes").and_then(json_num).unwrap_or(0.0);
         let Some(name) = window_for_duration(&json!(mins * 60.0)) else {
             continue;
         };
@@ -1229,7 +1348,8 @@ pub fn command_code_contribution(path: &Path, _now: DateTime<Utc>) -> FileContri
     let session = fname.split('.').next().unwrap_or("").to_string();
     if let Ok(file) = File::open(path) {
         let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
+        for raw_line in reader.split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&raw_line);
             let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1277,11 +1397,7 @@ pub fn command_code_contribution(path: &Path, _now: DateTime<Utc>) -> FileContri
     }
 }
 
-pub fn scan_command_code_stats(
-    now: DateTime<Utc>,
-    root: Option<&Path>,
-    state_dir: &Path,
-) -> Value {
+pub fn scan_command_code_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &Path) -> Value {
     let base = root
         .map(PathBuf::from)
         .unwrap_or_else(|| expand_tilde("~/.commandcode/projects"));
@@ -1297,27 +1413,7 @@ pub fn scan_command_code_stats(
     );
     let mut pi_included = false;
     if root.is_none() {
-        let (pi_parts, pi_scan) = scan_pi_transcripts("command-code", now, state_dir, None);
-        if !pi_parts.is_empty() {
-            let share = pi_share(&pi_parts, now);
-            parts.extend(pi_parts);
-            let scanned = scan.get("files_scanned").and_then(|v| v.as_u64()).unwrap_or(0)
-                + pi_scan
-                    .get("files_scanned")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-            let cached = scan.get("files_cached").and_then(|v| v.as_u64()).unwrap_or(0)
-                + pi_scan
-                    .get("files_cached")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-            scan.insert("files_scanned".to_string(), json!(scanned));
-            scan.insert("files_cached".to_string(), json!(cached));
-            for (k, v) in share {
-                scan.insert(k, v);
-            }
-            pi_included = true;
-        }
+        pi_included = merge_pi_stats("command-code", now, state_dir, &mut parts, &mut scan, false);
     }
     let mut stats = absorb(&parts, now);
     stats.source = if pi_included {
@@ -1462,13 +1558,7 @@ fn opencode_count(
                     }
                     if let Some(raw_tokens) = payload.get("tokens").and_then(|v| v.as_object()) {
                         let (bucket, total) = opencode_bucket(raw_tokens);
-                        stats.add_tokens(
-                            when,
-                            &session,
-                            opencode_model(&payload),
-                            &bucket,
-                            total,
-                        );
+                        stats.add_tokens(when, &session, opencode_model(&payload), &bucket, total);
                     }
                 }
                 waiting.clear();
@@ -1601,27 +1691,7 @@ pub fn scan_opencode_stats(now: DateTime<Utc>, root: Option<&Path>, state_dir: &
     let mut parts = vec![contribution];
     let mut pi_included = false;
     if root.is_none() {
-        let (pi_parts, pi_scan) = scan_pi_transcripts("opencode-go", now, state_dir, None);
-        if !pi_parts.is_empty() {
-            let share = pi_share(&pi_parts, now);
-            parts.extend(pi_parts);
-            let scanned = scan.get("files_scanned").and_then(|v| v.as_u64()).unwrap_or(0)
-                + pi_scan
-                    .get("files_scanned")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-            let cached = scan.get("files_cached").and_then(|v| v.as_u64()).unwrap_or(0)
-                + pi_scan
-                    .get("files_cached")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-            scan.insert("files_scanned".to_string(), json!(scanned));
-            scan.insert("files_cached".to_string(), json!(cached));
-            for (k, v) in share {
-                scan.insert(k, v);
-            }
-            pi_included = true;
-        }
+        pi_included = merge_pi_stats("opencode-go", now, state_dir, &mut parts, &mut scan, false);
     }
     let mut stats = absorb(&parts, now);
     stats.source = if pi_included {
@@ -1655,9 +1725,12 @@ pub fn cline_contribution(path: &Path, _now: DateTime<Utc>) -> FileContribution 
         return FileContribution::default();
     };
     let metadata = obj.get("metadata").and_then(|v| v.as_object());
-    let usage = metadata
-        .and_then(|m| m.get("aggregateUsage").or_else(|| m.get("usage")))
-        .and_then(|v| v.as_object());
+    let usage = metadata.and_then(|m| {
+        m.get("aggregateUsage")
+            .and_then(|v| v.as_object())
+            .filter(|u| !u.is_empty())
+            .or_else(|| m.get("usage").and_then(|v| v.as_object()))
+    });
     let (inp, out, cr, cw) = if let Some(u) = usage {
         (
             u.get("inputTokens").and_then(json_num).unwrap_or(0.0),
@@ -1791,8 +1864,12 @@ fn pi_contribution(
             }
             if rtype == "model_change" {
                 active = (
-                    row.get("provider").and_then(|v| v.as_str()).and_then(pi_alias),
-                    row.get("modelId").and_then(|v| v.as_str()).map(String::from),
+                    row.get("provider")
+                        .and_then(|v| v.as_str())
+                        .and_then(pi_alias),
+                    row.get("modelId")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
                 );
                 continue;
             }
@@ -1806,15 +1883,15 @@ fn pi_contribution(
                     if inherited {
                         continue;
                     }
-                    let (prov, model) = if let Some(p) = row.get("provider").and_then(|v| v.as_str())
-                    {
-                        (
-                            pi_alias(p),
-                            row.get("model").and_then(|v| v.as_str()).map(String::from),
-                        )
-                    } else {
-                        active.clone()
-                    };
+                    let (prov, model) =
+                        if let Some(p) = row.get("provider").and_then(|v| v.as_str()) {
+                            (
+                                pi_alias(p),
+                                row.get("model").and_then(|v| v.as_str()).map(String::from),
+                            )
+                        } else {
+                            active.clone()
+                        };
                     if let Some(when) = row.get("timestamp").and_then(parse_pi_time) {
                         if when > now {
                             deferred = true;
@@ -1832,7 +1909,9 @@ fn pi_contribution(
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
             if role == "assistant" {
                 active = (
-                    m.get("provider").and_then(|v| v.as_str()).and_then(pi_alias),
+                    m.get("provider")
+                        .and_then(|v| v.as_str())
+                        .and_then(pi_alias),
                     m.get("model").and_then(|v| v.as_str()).map(String::from),
                 );
             }
@@ -1841,7 +1920,11 @@ fn pi_contribution(
             }
             let Some(when) = row
                 .get("timestamp")
-                .filter(|v| !v.is_null() && v.as_str() != Some("") && v.as_i64() != Some(0))
+                .filter(|v| {
+                    !matches!(v, Value::Null | Value::Bool(false))
+                        && v.as_str() != Some("")
+                        && v.as_f64() != Some(0.0)
+                })
                 .or_else(|| m.get("timestamp"))
                 .and_then(parse_pi_time)
             else {
@@ -1860,7 +1943,10 @@ fn pi_contribution(
             if role == "user" {
                 pending_prompts.push(when);
             } else if role == "assistant" {
-                if m.get("provider").and_then(|v| v.as_str()).and_then(pi_alias) == Some(provider)
+                if m.get("provider")
+                    .and_then(|v| v.as_str())
+                    .and_then(pi_alias)
+                    == Some(provider)
                 {
                     for pw in &pending_prompts {
                         stats.add_prompt(*pw, &session_id);
@@ -1921,6 +2007,44 @@ pub fn pi_followed(mut result: Value) -> Value {
     result
 }
 
+pub fn merge_pi_stats(
+    provider: &str,
+    now: DateTime<Utc>,
+    state_dir: &Path,
+    parts: &mut Vec<Value>,
+    scan: &mut Map<String, Value>,
+    require_activity: bool,
+) -> bool {
+    let (pi_parts, pi_scan) = scan_pi_transcripts(provider, now, state_dir, None);
+    if pi_parts.is_empty() {
+        return false;
+    }
+    let share = pi_share(&pi_parts, now);
+    if require_activity {
+        let prompts = share
+            .get("pi_prompts")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let sessions = share
+            .get("pi_sessions")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if prompts == 0 && sessions == 0 {
+            return false;
+        }
+    }
+    parts.extend(pi_parts);
+    for field in ["files_scanned", "files_cached"] {
+        let total = scan.get(field).and_then(|v| v.as_u64()).unwrap_or(0)
+            + pi_scan.get(field).and_then(|v| v.as_u64()).unwrap_or(0);
+        scan.insert(field.to_string(), json!(total));
+    }
+    for (k, v) in share {
+        scan.insert(k, v);
+    }
+    true
+}
+
 pub fn pi_share(pi_parts: &[Value], now: DateTime<Utc>) -> Map<String, Value> {
     let pi = absorb(pi_parts, now);
     let mut sessions = HashSet::new();
@@ -1979,7 +2103,13 @@ pub fn scan_pi_transcripts(
         let ancestors = lineage.ancestors(path);
         let signature: String = ancestors
             .iter()
-            .map(|a| format!("{}:{}", resolved_path_str(a), stat_signature(std::slice::from_ref(a))))
+            .map(|a| {
+                format!(
+                    "{}:{}",
+                    resolved_path_str(a),
+                    stat_signature(std::slice::from_ref(a))
+                )
+            })
             .collect::<Vec<_>>()
             .join("|");
 
@@ -2054,10 +2184,19 @@ mod archive_tests {
     fn limits_include_newlines_and_unterminated_records() {
         let scan = |data: &[u8], total, line| read_rows(data, Some(total), line, |_| {});
         assert!(scan(b"{}\n{}", 5, 3).is_ok());
-        assert!(matches!(scan(b"{}\n{}", 4, 3), Err(CodexReadError::DecodeLimit)));
-        assert!(matches!(scan(b"{}\n", 5, 2), Err(CodexReadError::DecodeLimit)));
+        assert!(matches!(
+            scan(b"{}\n{}", 4, 3),
+            Err(CodexReadError::DecodeLimit)
+        ));
+        assert!(matches!(
+            scan(b"{}\n", 5, 2),
+            Err(CodexReadError::DecodeLimit)
+        ));
         let mut data = &b"unterminated"[..];
-        assert!(matches!(read_rows(&mut data, Some(20), 3, |_| {}), Err(CodexReadError::DecodeLimit)));
+        assert!(matches!(
+            read_rows(&mut data, Some(20), 3, |_| {}),
+            Err(CodexReadError::DecodeLimit)
+        ));
         assert_eq!(data, b"rminated");
     }
 }

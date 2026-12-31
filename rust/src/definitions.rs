@@ -1,10 +1,10 @@
 use crate::http_guard::{http_json, HttpError};
 use crate::schema::{
-    display_path, env_or_file_key, expand_tilde, from_epoch, is_valid_window_name, json_num,
-    now_utc, parse_iso, read_json, record, round_2, scrub, unknown, window, window_for_duration,
-    window_order, Balance, TIMEOUT_S,
+    add_duration_secs, display_path, env_or_file_key, expand_tilde, from_epoch,
+    is_valid_window_name, json_num, now_utc, parse_iso, plugin_dir, read_json, record, round_2,
+    scrub, unknown, window, window_for_duration, window_order, Balance, TIMEOUT_S,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,14 +95,8 @@ pub enum WindowSpec {
 #[derive(Debug, Clone)]
 pub enum CredentialSpec {
     None,
-    Env {
-        name: String,
-        files: Vec<PathBuf>,
-    },
-    JsonFile {
-        path: PathBuf,
-        field: String,
-    },
+    Env { name: String, files: Vec<PathBuf> },
+    JsonFile { path: PathBuf, field: String },
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +170,10 @@ fn extra_message(extra: &[String], where_ctx: &str) -> String {
 }
 
 pub fn definition_error_id(path: &Path) -> String {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
     format!("definition:{stem}")
 }
 
@@ -186,6 +183,14 @@ fn def_row(row_id: &str, origin: &str, reason: &str, status: &str) -> Value {
         obj.insert("definition".to_string(), Value::String(origin.to_string()));
     }
     row
+}
+
+fn format_json_repr(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => "None".to_string(),
+        Some(Value::String(s)) => format!("'{s}'"),
+        Some(other) => other.to_string(),
+    }
 }
 
 pub fn definitions_dirs() -> Vec<PathBuf> {
@@ -198,7 +203,12 @@ pub fn definitions_dirs() -> Vec<PathBuf> {
                 .collect();
         }
     }
-    vec![expand_tilde("~/.config/tmos-ai-usage/providers.d")]
+    let mut dirs = Vec::new();
+    if let Some(root) = plugin_dir() {
+        dirs.push(root.join("providers.d"));
+    }
+    dirs.push(expand_tilde("~/.config/tmos-ai-usage/providers.d"));
+    dirs
 }
 
 fn validate_window(raw: &Value, index: usize) -> Result<WindowSpec, String> {
@@ -209,12 +219,20 @@ fn validate_window(raw: &Value, index: usize) -> Result<WindowSpec, String> {
     let kind = clean_str(obj.get("kind"));
     let allowed: &[&str] = match kind.as_deref() {
         Some("percent") => &["kind", "window", "window_from_duration", "path", "reset"],
-        Some("ratio") => &["kind", "window", "window_from_duration", "used", "cap", "reset"],
+        Some("ratio") => &[
+            "kind",
+            "window",
+            "window_from_duration",
+            "used",
+            "cap",
+            "reset",
+        ],
         Some("map") => &["kind", "from", "keys", "percent", "reset", "status"],
         Some("list") => &["kind", "from", "by", "keys", "percent", "reset", "status"],
-        other => {
+        _ => {
             return Err(format!(
-                "{ctx}.kind is {other:?}; the supported mappings are list, map, percent, ratio"
+                "{ctx}.kind is {}; the supported mappings are list, map, percent, ratio",
+                format_json_repr(obj.get("kind"))
             ));
         }
     };
@@ -282,7 +300,9 @@ fn validate_window(raw: &Value, index: usize) -> Result<WindowSpec, String> {
 
     if kind_str == "percent" {
         let Some(path) = clean_str(obj.get("path")).filter(|s| dotted_re().is_match(s)) else {
-            return Err(format!("{ctx}.path must be a dotted path into the response"));
+            return Err(format!(
+                "{ctx}.path must be a dotted path into the response"
+            ));
         };
         return Ok(WindowSpec::Percent {
             window: window_name,
@@ -294,7 +314,9 @@ fn validate_window(raw: &Value, index: usize) -> Result<WindowSpec, String> {
 
     if kind_str == "ratio" {
         let Some(used) = clean_str(obj.get("used")).filter(|s| dotted_re().is_match(s)) else {
-            return Err(format!("{ctx}.used must be a dotted path into the response"));
+            return Err(format!(
+                "{ctx}.used must be a dotted path into the response"
+            ));
         };
         let Some(cap) = clean_str(obj.get("cap")).filter(|s| dotted_re().is_match(s)) else {
             return Err(format!("{ctx}.cap must be a dotted path into the response"));
@@ -313,7 +335,10 @@ fn validate_window(raw: &Value, index: usize) -> Result<WindowSpec, String> {
             "{ctx}.from must be a dotted path to the object or array of windows"
         ));
     };
-    let Some(raw_keys) = obj.get("keys").and_then(|v| v.as_object()).filter(|m| !m.is_empty())
+    let Some(raw_keys) = obj
+        .get("keys")
+        .and_then(|v| v.as_object())
+        .filter(|m| !m.is_empty())
     else {
         return Err(format!(
             "{ctx}.keys must map the provider's own field to a window, for example {{\"five_hour\": \"5h\"}}"
@@ -336,12 +361,16 @@ fn validate_window(raw: &Value, index: usize) -> Result<WindowSpec, String> {
         keys.insert(k.clone(), wn.to_string());
     }
     let Some(percent) = clean_str(obj.get("percent")).filter(|s| dotted_re().is_match(s)) else {
-        return Err(format!("{ctx}.percent must be a dotted path inside each item"));
+        return Err(format!(
+            "{ctx}.percent must be a dotted path inside each item"
+        ));
     };
     let status = clean_str(obj.get("status"));
     if let Some(ref st) = status {
         if !dotted_re().is_match(st) {
-            return Err(format!("{ctx}.status must be a dotted path inside each item"));
+            return Err(format!(
+                "{ctx}.status must be a dotted path inside each item"
+            ));
         }
     }
 
@@ -377,7 +406,8 @@ pub fn validate_definition(document: &Value, origin: &str) -> Result<DefinitionS
     let version = obj.get("definition_version");
     if version.and_then(|v| v.as_i64()) != Some(DEFINITION_VERSION) {
         return Err(format!(
-            "definition_version must be {DEFINITION_VERSION}, got {version:?}"
+            "definition_version must be {DEFINITION_VERSION}, got {}",
+            format_json_repr(version)
         ));
     }
     let Some(provider_id) = clean_str(obj.get("id")).filter(|s| def_id_re().is_match(s)) else {
@@ -400,7 +430,7 @@ pub fn validate_definition(document: &Value, origin: &str) -> Result<DefinitionS
         return Err(extra_message(&extras, ""));
     }
     let label = clean_str(obj.get("label"));
-    if label.as_ref().is_some_and(|l| l.len() > 60) {
+    if label.as_ref().is_some_and(|l| l.chars().count() > 60) {
         return Err("`label` is longer than 60 characters".to_string());
     }
 
@@ -460,12 +490,12 @@ pub fn validate_definition(document: &Value, origin: &str) -> Result<DefinitionS
     }
 
     let timeout_s = match endpoint.get("timeout_s") {
-        None | Some(Value::Null) => TIMEOUT_S,
+        None => TIMEOUT_S,
         Some(v) => match json_num(v) {
             Some(t) if t > 0.0 && t <= 30.0 => t,
             _ => {
                 return Err(
-                    "`endpoint.timeout_s` must be a number of seconds in (0, 30]".to_string()
+                    "`endpoint.timeout_s` must be a number of seconds in (0, 30]".to_string(),
                 );
             }
         },
@@ -528,14 +558,18 @@ pub fn validate_definition(document: &Value, origin: &str) -> Result<DefinitionS
                 field,
             }
         }
-        other => {
+        _ => {
             return Err(format!(
-                "unsupported credential kind {other:?} (env | json_file | none)"
+                "unsupported credential kind {} (env | json_file | none)",
+                format_json_repr(cred.get("kind"))
             ));
         }
     };
 
-    let Some(raw_windows) = obj.get("windows").and_then(|v| v.as_array()).filter(|a| !a.is_empty())
+    let Some(raw_windows) = obj
+        .get("windows")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
     else {
         return Err("`windows` must be a non-empty array".to_string());
     };
@@ -544,7 +578,9 @@ pub fn validate_definition(document: &Value, origin: &str) -> Result<DefinitionS
     for (idx, rw) in raw_windows.iter().enumerate() {
         let wspec = validate_window(rw, idx)?;
         let declared_name = match &wspec {
-            WindowSpec::Percent { window, .. } | WindowSpec::Ratio { window, .. } => window.as_deref(),
+            WindowSpec::Percent { window, .. } | WindowSpec::Ratio { window, .. } => {
+                window.as_deref()
+            }
             _ => None,
         };
         if let Some(wn) = declared_name {
@@ -561,7 +597,13 @@ pub fn validate_definition(document: &Value, origin: &str) -> Result<DefinitionS
         };
         let b_extras = extra_keys(
             bobj,
-            &["remaining", "funded", "currency", "currency_path", "estimated"],
+            &[
+                "remaining",
+                "funded",
+                "currency",
+                "currency_path",
+                "estimated",
+            ],
         );
         if !b_extras.is_empty() {
             return Err(extra_message(&b_extras, "balance"));
@@ -637,10 +679,7 @@ fn definition_reset(
         "iso" => parse_iso(raw),
         "epoch_s" => from_epoch(raw, "s"),
         "epoch_ms" => from_epoch(raw, "ms"),
-        "duration_s" => {
-            let secs = json_num(raw)?;
-            Some(now + Duration::milliseconds((secs * 1000.0).round() as i64))
-        }
+        "duration_s" => add_duration_secs(now, json_num(raw)?),
         _ => None,
     }
 }
@@ -711,7 +750,12 @@ pub fn parse_definition(
                     let used = dig(payload, path).and_then(json_num);
                     if let (Some(n), Some(u)) = (name, used) {
                         if seen.insert(n.clone()) {
-                            rows.push(window(&n, u, definition_reset(reset.as_ref(), payload, now), now));
+                            rows.push(window(
+                                &n,
+                                u,
+                                definition_reset(reset.as_ref(), payload, now),
+                                now,
+                            ));
                         }
                     }
                 }
@@ -813,7 +857,10 @@ pub fn parse_definition(
         if rows.is_empty() {
             unknown(
                 &spec.id,
-                &definition_reason(spec, "no configured window carried a number in the response"),
+                &definition_reason(
+                    spec,
+                    "no configured window carried a number in the response",
+                ),
                 "api",
                 "unknown",
             )
@@ -932,10 +979,9 @@ pub fn definition_url(spec: &DefinitionSpec) -> String {
     if trimmed.is_empty() {
         return spec.url.clone();
     }
-    let (Ok(orig), Ok(repl)) = (Url::parse(&spec.url), Url::parse(trimmed)) else {
-        return spec.url.clone();
+    let (Ok(orig), Ok(mut rebuilt)) = (Url::parse(&spec.url), Url::parse(trimmed)) else {
+        return trimmed.to_string();
     };
-    let mut rebuilt = repl;
     rebuilt.set_path(orig.path());
     rebuilt.set_query(orig.query());
     rebuilt.set_fragment(orig.fragment());

@@ -40,9 +40,12 @@ fn stable_inbox_requires_complete_exports_and_a_valid_ledger() {
     let raw = b"{\"id\":1}\r\n{\"id\":2}";
     let write_index = |bytes: &[u8], status: &str| {
         let hash = format!("{:x}", Sha256::digest(bytes));
-        private(&index, &json!({"version":1,"cursor":"","files":{
-            "batch.JSONL":{"sha256":hash,"status":status}
-        }}));
+        private(
+            &index,
+            &json!({"version":1,"cursor":"","files":{
+                "batch.JSONL":{"sha256":hash,"status":status}
+            }}),
+        );
     };
     let check = || {
         let output = Command::new(env!("CARGO_BIN_EXE_usage-stats"))
@@ -83,7 +86,10 @@ fn stable_inbox_requires_complete_exports_and_a_valid_ledger() {
     assert!(!check());
     fs::write(&file, raw).unwrap();
     write_index(raw, "complete");
-    private(&ledger, &json!({"schema_version":3,"events":{"bad":"bad"},"tasks":{}}));
+    private(
+        &ledger,
+        &json!({"schema_version":3,"events":{"bad":"bad"},"tasks":{}}),
+    );
     assert!(!check());
 }
 

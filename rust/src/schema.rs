@@ -1,14 +1,14 @@
-use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 use std::env;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use tempfile::NamedTempFile;
 
 pub const SCHEMA_VERSION: u32 = 3;
 pub const TIMEOUT_S: f64 = 8.0;
@@ -65,11 +65,65 @@ pub fn iso(dt: DateTime<Utc>) -> String {
     }
 }
 
-pub fn iso_opt(dt: Option<DateTime<Utc>>) -> Option<String> {
-    dt.map(iso)
+pub fn is_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-/// ISO-8601 with Z, offsets, or fractional seconds; None on anything else.
+pub fn truncate_micros(dt: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(dt.timestamp_micros()).unwrap_or(dt)
+}
+
+/// Strict `YYYY-MM-DD` date parser rejecting signed/short years and year 0000.
+pub fn parse_iso_date(s: &str) -> Option<NaiveDate> {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if year < 1 {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+/// Parse an offset-aware ISO-8601 timestamp into UTC at microsecond precision. Rejects naive
+/// strings, and times outside the years 1 to 9999 in UTC, which no reader of our files accepts.
+pub fn parse_utc_aware(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let utc = |dt: DateTime<FixedOffset>| {
+        let when = truncate_micros(dt.with_timezone(&Utc));
+        (1..=9999).contains(&when.year()).then_some(when)
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return utc(dt);
+    }
+    let mut normalized = trimmed.replace(' ', "T");
+    if normalized.ends_with('z') {
+        normalized.pop();
+        normalized.push('Z');
+    }
+    DateTime::parse_from_rfc3339(&normalized)
+        .or_else(|_| DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f%#z"))
+        .or_else(|_| DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M%#z"))
+        .ok()
+        .and_then(utc)
+}
+
+/// ISO-8601 with Z, offsets, fractional seconds, naive UTC, or date-only; None on anything else.
 pub fn parse_iso(value: &Value) -> Option<DateTime<Utc>> {
     let s = value.as_str()?.trim();
     parse_iso_str(s)
@@ -80,33 +134,51 @@ pub fn parse_iso_str(s: &str) -> Option<DateTime<Utc>> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc));
+    if let Some(dt) = parse_utc_aware(trimmed) {
+        return Some(dt);
     }
-    // Try ISO-8601 with space separator or without timezone (naive -> UTC)
     let normalized = trimmed.replace(' ', "T");
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
-        return Some(dt.with_timezone(&Utc));
+    if let Ok(naive) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M"))
+    {
+        return Some(truncate_micros(Utc.from_utc_datetime(&naive)));
     }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(Utc.from_utc_datetime(&naive));
+    parse_iso_date(trimmed)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|naive| Utc.from_utc_datetime(&naive))
+}
+
+pub fn add_duration_secs(now: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
+    if !secs.is_finite() || secs.abs() > 1e12 {
+        return None;
     }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S") {
-        return Some(Utc.from_utc_datetime(&naive));
+    let millis = (secs * 1000.0).round();
+    if !millis.is_finite() || millis < i64::MIN as f64 || millis >= i64::MAX as f64 {
+        return None;
     }
-    None
+    now.checked_add_signed(chrono::Duration::milliseconds(millis as i64))
 }
 
 /// Convert epoch seconds or milliseconds to UTC DateTime.
 pub fn from_epoch(value: &Value, unit: &str) -> Option<DateTime<Utc>> {
     let raw = json_num(value)?;
     let seconds = if unit == "ms" { raw / 1000.0 } else { raw };
-    if !seconds.is_finite() || seconds <= 0.0 {
+    if seconds <= 0.0 {
         return None;
     }
-    let whole = seconds.floor() as i64;
-    let nanos = ((seconds - seconds.floor()) * 1_000_000_000.0).round() as u32;
-    Utc.timestamp_opt(whole, nanos.min(999_999_999)).single()
+    epoch_seconds(seconds)
+}
+
+/// Epoch seconds as a time rounded to the microsecond, or None outside the years 1 to 9999.
+pub fn epoch_seconds(seconds: f64) -> Option<DateTime<Utc>> {
+    if !seconds.is_finite() || seconds.abs() > 1e12 {
+        return None;
+    }
+    let whole = seconds.floor();
+    let micros = ((seconds - whole) * 1_000_000.0).round_ties_even() as i64;
+    let when = DateTime::from_timestamp_micros(whole as i64 * 1_000_000 + micros)?;
+    (1..=9999).contains(&when.year()).then_some(when)
 }
 
 /// A finite float from a JSON number, or None for bool/non-number.
@@ -154,7 +226,7 @@ pub fn json_int(value: &Value) -> i64 {
 }
 
 pub fn round_1(value: f64) -> f64 {
-    let r = (value * 10.0).round() / 10.0;
+    let r = (value * 10.0).round_ties_even() / 10.0;
     if r == 0.0 {
         0.0
     } else {
@@ -163,7 +235,7 @@ pub fn round_1(value: f64) -> f64 {
 }
 
 pub fn round_2(value: f64) -> f64 {
-    let r = (value * 100.0).round() / 100.0;
+    let r = (value * 100.0).round_ties_even() / 100.0;
     if r == 0.0 {
         0.0
     } else {
@@ -172,6 +244,9 @@ pub fn round_2(value: f64) -> f64 {
 }
 
 pub fn clamp_pct(value: f64) -> f64 {
+    if value.is_nan() {
+        return 0.0;
+    }
     round_1(value.clamp(0.0, 100.0))
 }
 
@@ -201,7 +276,7 @@ pub fn window(
         name: name.to_string(),
         used_pct: used,
         remaining_pct: remaining,
-        resets_at: iso_opt(resets_at),
+        resets_at: resets_at.map(iso),
         resets_in_s,
     }
 }
@@ -276,7 +351,7 @@ pub struct StatsDocument {
     pub note: Option<String>,
 }
 
-/// Build a provider record matching `usage_collector.py::record(...)`.
+/// Build a provider record.
 pub fn record(
     provider: &str,
     status: &str,
@@ -344,10 +419,15 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy().to_string();
-    let home = home_dir().to_string_lossy().to_string();
-    if !home.is_empty() && text.starts_with(&(home.clone() + "/")) {
+    let raw_home = home_dir().to_string_lossy().to_string();
+    let home = if raw_home.len() > 1 {
+        raw_home.trim_end_matches('/')
+    } else {
+        raw_home.as_str()
+    };
+    if !home.is_empty() && home != "/" && text.starts_with(&format!("{home}/")) {
         format!("~{}", &text[home.len()..])
-    } else if text == home {
+    } else if !home.is_empty() && text == home {
         "~".to_string()
     } else {
         text
@@ -364,6 +444,49 @@ pub fn default_state_dir() -> PathBuf {
         }
     }
     expand_tilde("~/.local/state/tmos-ai-usage")
+}
+
+/// Locate the plugin's own root directory from `$TMOS_USAGE_PLUGIN_DIR` or from
+/// the canonicalized running executable path, never from the current directory.
+pub fn plugin_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = env::var("TMOS_USAGE_PLUGIN_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            let expanded = expand_tilde(trimmed);
+            return Some(fs::canonicalize(&expanded).unwrap_or(expanded));
+        }
+    }
+    let exe = env::current_exe().ok()?;
+    let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+    let parent = resolved.parent()?;
+    if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    let mut cursor = Some(parent);
+    for _ in 0..5 {
+        let Some(dir) = cursor else { break };
+        if dir.join("manifest.json").is_file()
+            || dir
+                .join("collector")
+                .join("offer-observations.json")
+                .is_file()
+            || dir.join("bin").join("tmos-ai-task").is_file()
+        {
+            return Some(dir.to_path_buf());
+        }
+        cursor = dir.parent();
+    }
+    parent.parent().map(Path::to_path_buf)
+}
+
+/// Locate a plugin-bundled asset (such as `collector/fixtures` or
+/// `collector/offer-observations.json`) inside the plugin's own folder,
+/// never falling back to the current working directory.
+pub fn find_plugin_asset(rel: &str) -> Option<PathBuf> {
+    let candidate = plugin_dir()?.join(rel);
+    candidate
+        .exists()
+        .then(|| fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 pub fn read_json(path: &Path) -> Option<Value> {
@@ -403,44 +526,14 @@ pub fn env_or_file_key(env_name: &str, env_files: &[PathBuf]) -> Option<String> 
     None
 }
 
-/// Atomic JSON write: temp file in same dir + fsync + rename.
-pub fn write_cache_atomic(document: &Value, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = NamedTempFile::with_prefix_in(".usage-", parent)?;
-    let serialized = serde_json::to_string_pretty(document)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    tmp.write_all(serialized.as_bytes())?;
-    tmp.write_all(b"\n")?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
-/// Atomic JSON write with 0600 permissions (for gate/lock files).
+/// Atomic compact JSON write with 0600 permissions (for gate/cache files).
+#[cfg(unix)]
 pub fn write_private_json_atomic(document: &Value, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = NamedTempFile::with_prefix_in(".gate-", parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
-    }
-    let serialized = serde_json::to_string(document)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    tmp.write_all(serialized.as_bytes())?;
-    tmp.write_all(b"\n")?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    crate::private_file::write_json_atomic(path, document, false)
+        .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
-/// Compute `document_totals(providers)` matching Python's `usage_collector.py`.
+/// Compute `document_totals(providers)`.
 pub fn document_totals(providers: &[Value]) -> Value {
     let mut today: i64 = 0;
     let mut week: i64 = 0;
@@ -465,20 +558,20 @@ pub fn document_totals(providers: &[Value]) -> Value {
         with_stats += 1;
         if let Some(current) = stats.get("today").and_then(|v| v.as_object()) {
             if let Some(t) = current.get("tokens") {
-                today += json_int(t);
+                today = today.saturating_add(json_int(t));
             }
         }
         if let Some(days) = stats.get("recent_days").and_then(|v| v.as_array()) {
             for day in days {
                 if let Some(t) = day.get("tokens") {
-                    week += json_int(t);
+                    week = week.saturating_add(json_int(t));
                 }
             }
         }
         if let Some(days) = stats.get("daily").and_then(|v| v.as_array()) {
             for day in days {
                 if let Some(t) = day.get("tokens") {
-                    window_total += json_int(t);
+                    window_total = window_total.saturating_add(json_int(t));
                 }
             }
         }
@@ -494,45 +587,25 @@ pub fn document_totals(providers: &[Value]) -> Value {
     })
 }
 
-/// Acquire a non-blocking exclusive flock on `path` (returning `Ok(None)` if already locked).
-#[cfg(unix)]
-pub fn try_lock_exclusive(path: &Path) -> std::io::Result<Option<File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Ok(Some(file))
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::WouldBlock
-            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-        {
-            Ok(None)
-        } else {
-            Err(err)
-        }
-    }
-}
-
 pub fn token_fingerprint(token: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(token.as_bytes());
     let mut out = String::with_capacity(16);
     for b in &hash[..8] {
-        use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Percent-encode one URL path segment (RFC 3986 unreserved characters pass through).
+pub fn encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
     }
     out
 }
@@ -542,18 +615,149 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let hash = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in hash {
-        use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
 
-pub fn blank_bucket() -> HashMap<String, i64> {
-    let mut m = HashMap::new();
-    m.insert("input_tokens".to_string(), 0);
-    m.insert("output_tokens".to_string(), 0);
-    m.insert("cache_read_tokens".to_string(), 0);
-    m.insert("cache_write_tokens".to_string(), 0);
-    m.insert("total_tokens".to_string(), 0);
-    m
+/// Write a JSON string escaped identically to Python `json.dumps(s, ensure_ascii=True)`.
+pub fn py_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c if (c as u32) <= 0xFFFF => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{u:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn write_py_float(out: &mut String, f: f64) -> Option<()> {
+    if !f.is_finite() {
+        return None;
+    }
+    if f == 0.0 {
+        out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
+        return Some(());
+    }
+    if f.is_sign_negative() {
+        out.push('-');
+    }
+    let raw = serde_json::to_string(&f.abs()).ok()?;
+    let (mant, exp) = match raw.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (raw.as_str(), 0),
+    };
+    let (mut digits, mut int_len, mut dot) = (String::new(), 0i32, false);
+    for ch in mant.chars() {
+        if ch == '.' {
+            dot = true;
+        } else {
+            digits.push(ch);
+            if !dot {
+                int_len += 1;
+            }
+        }
+    }
+    let lo = digits.find(|c| c != '0')?;
+    let hi = digits.rfind(|c| c != '0')?;
+    let sig = digits.get(lo..=hi)?;
+    let sci = exp + int_len - 1 - lo as i32;
+
+    if !(-4..16).contains(&sci) {
+        let mut chars = sig.chars();
+        if let Some(first) = chars.next() {
+            out.push(first);
+            if !chars.as_str().is_empty() {
+                out.push('.');
+                out.push_str(chars.as_str());
+            }
+        }
+        let _ = if sci < 0 {
+            write!(out, "e-{:02}", -sci)
+        } else {
+            write!(out, "e+{sci:02}")
+        };
+    } else if sci < 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-sci - 1) as usize));
+        out.push_str(sig);
+    } else {
+        let n = (sci + 1) as usize;
+        if n >= sig.len() {
+            out.push_str(sig);
+            out.extend(std::iter::repeat_n('0', n - sig.len()));
+            out.push_str(".0");
+        } else if let (Some(a), Some(b)) = (sig.get(..n), sig.get(n..)) {
+            out.push_str(a);
+            out.push('.');
+            out.push_str(b);
+        }
+    }
+    Some(())
+}
+
+fn write_py_json_value(out: &mut String, value: &Value) -> Option<()> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = n.as_u64() {
+                let _ = write!(out, "{u}");
+            } else {
+                write_py_float(out, n.as_f64()?)?;
+            }
+        }
+        Value::String(s) => py_json_string(out, s),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_py_json_value(out, item)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                py_json_string(out, k);
+                out.push(':');
+                write_py_json_value(out, v)?;
+            }
+            out.push('}');
+        }
+    }
+    Some(())
+}
+
+/// Byte-for-byte match for Python `json.dumps(v, sort_keys=True, separators=(",", ":"), allow_nan=False)`.
+pub fn py_json_compact(value: &Value) -> Option<String> {
+    let mut out = String::new();
+    write_py_json_value(&mut out, value)?;
+    Some(out)
 }

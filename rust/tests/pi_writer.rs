@@ -146,34 +146,48 @@ fn resumes_a_legacy_export_and_stops_at_both_limits() {
 
 #[test]
 fn setup_requires_an_executable_in_both_managed_and_copied_extensions() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let root = tmp.path();
     let plugin = root.join("plugin");
     let bundle = plugin.join("integration/pi");
     let installed = root.join("agent/extensions/tmos-ai-usage");
     fs::create_dir_all(&bundle).unwrap();
-    fs::create_dir(plugin.join("collector")).unwrap();
-    for name in [
-        "collector/setup.py",
-        "collector/pi_activity.py",
-        "integration/pi/package.json",
-        "integration/pi/index.js",
-        "integration/pi/observer.js",
+    for (name, fallback) in [
+        (
+            "package.json",
+            r#"{"name":"tmos-ai-usage","main":"index.js"}"#,
+        ),
+        ("index.js", "// synthetic entrypoint\n"),
+        ("observer.js", "// synthetic observer\n"),
     ] {
-        fs::copy(Path::new("..").join(name), plugin.join(name)).unwrap();
+        let dest = bundle.join(name);
+        let live = Path::new("../integration/pi").join(name);
+        let legacy = Path::new("../old/integration/pi").join(name);
+        if live.is_file() {
+            fs::copy(&live, &dest).unwrap();
+        } else if legacy.is_file() {
+            fs::copy(&legacy, &dest).unwrap();
+        } else {
+            fs::write(&dest, fallback).unwrap();
+        }
     }
     let writer = bundle.join("pi-turn-writer");
     fs::write(&writer, b"fixture").unwrap();
     let invoke = |action: &str, success: bool| {
-        let result = Command::new("python3")
-            .arg(plugin.join("collector/setup.py"))
+        let result = Command::new(env!("CARGO_BIN_EXE_tmos-ai-usage-setup"))
             .args([action, "--state-dir"])
             .arg(root.join("state"))
+            .arg("--plugin-dir")
+            .arg(&plugin)
             .env("HOME", root)
             .env("PI_CODING_AGENT_DIR", root.join("agent"))
             .output()
             .unwrap();
         assert_eq!(result.status.success(), success, "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
         serde_json::from_slice::<Value>(&result.stdout).unwrap()
     };
     let present = || invoke("status", true)["pi_observer"]["installed"] == true;

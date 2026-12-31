@@ -7,7 +7,7 @@
 //
 // What it does, and nothing else:
 //
-//   * runs the bundled collector (`collector/usage_collector.py`, python3 standard library only)
+//   * runs the bundled Rust collector (`tmos-ai-usage`, via `bin/run-collector`)
 //     shortly after the shell starts, then every `intervalSec`
 //   * hands it this plugin's own state directory, so nothing here depends on where the plugin was
 //     installed from, or on any other application being present
@@ -82,7 +82,7 @@ Item {
             }
             var detail = String(collectorErr.text || "").replace(/\s+/g, " ").trim();
             if (detail.length > 0) root.lastError = detail.slice(0, 240);
-            else if (exitCode === 127) root.lastError = "python3 not found — the collector needs python3 (" + root.collectorPath + ")";
+            else if (exitCode === 127 || exitCode < 0) root.lastError = "tmos-ai-usage not found — build or install the collector (" + root.collectorPath + ")";
             else root.lastError = "collector exited " + exitCode;
         }
     }

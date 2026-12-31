@@ -1,6 +1,6 @@
 ---
 # The plugin's own gate: the same command a release is cut on, run on every
-# push. `omarchy plugin validate` needs an Omarchy host and qmllint needs Qt's
+# push. `omarchy plugin validate` needs an Omarchy host and qmlformat needs Qt's
 # declarative tools, so both are installed best-effort and the script prints a
 # SKIP rather than failing when one is absent.
 #
@@ -26,93 +26,41 @@ jobs:
     steps:
       # v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # v5
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.x"
-      - name: Install qmllint (Qt declarative tools)
+      - name: Install Qt declarative tools, Node.js, SQLite, and zstd
         timeout-minutes: 6
         run: |
           set -euo pipefail
           apt=(sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
           "${apt[@]}" update -qq
           "${apt[@]}" install -y --no-install-recommends \
-            qt6-declarative-dev-tools nodejs
-          test -x /usr/lib/qt6/bin/qmllint
-      - name: Install ruff
-        run: python -m pip install -q ruff==0.16.6
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-      - name: Stage the Pi writer for the installed observer tests
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --manifest-path rust/Cargo.toml --bin pi-turn-writer
-          install -m755 rust/target/release/pi-turn-writer integration/pi/pi-turn-writer
-          test "$(stat -c%s integration/pi/pi-turn-writer)" -le 2097152
-      - name: Run the gate
-        run: ./scripts/check.sh
-
-  rust:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
-    steps:
-      # v4
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # v5 (used by direct Python-vs-Rust parity tests)
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.x"
-      - name: Install libsqlite3-dev
-        timeout-minutes: 6
-        run: |
-          set -euo pipefail
-          apt=(sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
-          "${apt[@]}" update -qq
-          "${apt[@]}" install -y --no-install-recommends libsqlite3-dev zstd
+            qt6-declarative-dev-tools nodejs libsqlite3-dev zstd
+          test -x /usr/lib/qt6/bin/qmlformat
       # stable
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          components: clippy
+          components: clippy, rustfmt
       # v2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - name: Cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Cargo test
-        run: cargo test
-      - name: Offline selftest
-        run: cargo run -- --selftest
-      - name: Exercise the installed scanner and full document publisher
+      - name: Run the gate
+        run: ./scripts/check.sh
+      - name: Record binary checksums
         run: |
-          set -euo pipefail
-          cargo build --release --locked --bin usage-stats --bin pi-turn-writer
-          install -m 755 target/release/usage-stats ../bin/usage-stats
-          install -m 755 target/release/pi-turn-writer ../integration/pi/pi-turn-writer
-          cd ../collector
-          TMOS_USAGE_NATIVE_STATS=1 python -m unittest test_cline_history test_inference_reports
-          TMOS_USAGE_NATIVE_STATS=1 python -m unittest test_outcome_ingest test_outcome_ledger test_report_ingest test_request_log_import
-          TMOS_USAGE_NATIVE_STATS=1 python -m unittest \
-            test_usage_history.UsageHistoryTest.test_busy_window_includes_older_sessions \
-            test_usage_history.UsageHistoryTest.test_compressed_rollout_and_plain_twin_count_once \
-            test_usage_history.UsageHistoryTest.test_missing_decoder_is_reported_separately_from_decompression_limit \
-            test_usage_history.UsageHistoryTest.test_claude_roots_share_sessions_and_keep_distinct_agents \
-            test_usage_history.UsageHistoryTest.test_pruned_days_survive_while_recomputed_days_replace_stored_counts
-          cd ..
-          ./scripts/check.sh
-          sha256sum bin/usage-stats integration/pi/pi-turn-writer
+          sha256sum \
+            bin/tmos-ai-usage \
+            bin/tmos-ai-usage-setup \
+            bin/pilotdeck-import \
+            target/release/tmos-ai-task \
+            integration/pi/pi-turn-writer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          name: pi-turn-writer-linux-x64
-          path: integration/pi/pi-turn-writer
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          name: usage-stats-linux-x64
-          path: bin/usage-stats
+          name: tmos-ai-usage-linux-x64
+          path: |
+            bin/tmos-ai-usage
+            bin/tmos-ai-usage-setup
+            bin/pilotdeck-import
+            bin/built-from
+            target/release/tmos-ai-task
+            integration/pi/pi-turn-writer
           if-no-files-found: error
           retention-days: 3

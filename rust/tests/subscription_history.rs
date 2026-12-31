@@ -48,7 +48,12 @@ fn secondary_daily_file_never_replaces_or_inherits_the_primary() {
     let scratch = tempdir().unwrap();
     let home = scratch.path();
     let primary = logs(home);
-    write_export(&primary.join("transcript_full.jsonl"), AT, 100, 1_770_735_000);
+    write_export(
+        &primary.join("transcript_full.jsonl"),
+        AT,
+        100,
+        1_770_735_000,
+    );
     assert_eq!(scan(home, AT)["totals"]["tokens"], 120);
     let state = home.join("state");
     let daily = state.join("daily-antigravity.json");

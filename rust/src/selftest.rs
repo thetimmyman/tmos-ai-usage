@@ -3,26 +3,42 @@ use crate::parsers::{
     parse_claude_code, parse_clinepass, parse_clinepass_limits, parse_codex, parse_command_code,
     parse_opencode,
 };
-use crate::schema::{read_json, scrub};
+use crate::schema::{find_plugin_asset, read_json, scrub};
 use crate::stats::{
-    cline_contribution, codex_local_rate_limits, command_code_contribution, scan_claude_stats,
-    scan_cline_stats, scan_codex_stats, scan_command_code_stats,
+    claude_contribution, cline_contribution, codex_contribution, codex_local_rate_limits,
+    command_code_contribution, scan_claude_stats, scan_cline_stats, scan_codex_stats,
+    scan_command_code_stats, stats_for,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{json, Value};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
 fn find_fixtures_dir() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("collector/fixtures"),
-        PathBuf::from("../collector/fixtures"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../collector/fixtures"),
-    ];
-    candidates.into_iter().find(|p| p.is_dir())
+    find_plugin_asset("collector/fixtures").filter(|p| p.is_dir())
 }
 
-fn load_fixture(path: &Path) -> Value {
-    read_json(path).unwrap_or_else(|| json!({}))
+fn load_fixture(path: &Path) -> Option<Value> {
+    read_json(path)
+}
+
+fn stage_dir_with_mtime(src: &Path, dst: &Path, stamp: DateTime<Utc>) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    let target_time: SystemTime =
+        UNIX_EPOCH + StdDuration::from_secs(stamp.timestamp().max(0) as u64);
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            stage_dir_with_mtime(&sp, &dp, stamp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp)?;
+            let _ = fs::File::open(&dp).and_then(|f| f.set_modified(target_time));
+        }
+    }
+    Ok(())
 }
 
 fn find_window<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
@@ -32,31 +48,49 @@ fn find_window<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
         .find(|w| w.get("name").and_then(|v| v.as_str()) == Some(name))
 }
 
-/// Offline fixture selftest mirroring `usage_collector.py::_selftest()`.
+/// Offline fixture selftest.
 pub fn run_selftest() -> i32 {
     let Some(fixtures_root) = find_fixtures_dir() else {
         eprintln!("FAIL   could not locate collector/fixtures directory");
         return 1;
     };
     let usage_dir = fixtures_root.join("usage");
-    let now: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 9, 21, 20, 0, 0).unwrap();
-    let mut failures = 0;
+    let Some(now) = Utc.with_ymd_and_hms(2026, 9, 21, 20, 0, 0).single() else {
+        eprintln!("FAIL   invalid fixed selftest timestamp");
+        return 1;
+    };
+    let failures = std::cell::Cell::new(0);
 
-    let mut check = |label: &str, ok: bool| {
+    let check = |label: &str, ok: bool| {
         if ok {
             println!("PASS   {label}");
         } else {
             println!("FAIL   {label}");
-            failures += 1;
+            failures.set(failures.get() + 1);
+        }
+    };
+
+    let req_fixture = |path: &Path| -> Value {
+        match load_fixture(path) {
+            Some(v) => v,
+            None => {
+                println!("FAIL   missing or invalid fixture {}", path.display());
+                failures.set(failures.get() + 1);
+                json!({})
+            }
         }
     };
 
     // 1. opencode-go
-    let oc = parse_opencode(&load_fixture(&usage_dir.join("opencode-go.json")), Some(now));
+    let oc = parse_opencode(&req_fixture(&usage_dir.join("opencode-go.json")), Some(now));
     check(
         "opencode-go: ok with 5h/week/month",
         oc.get("status").and_then(|v| v.as_str()) == Some("ok")
-            && oc.get("windows").and_then(|v| v.as_array()).map(|a| a.len()) == Some(3),
+            && oc
+                .get("windows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                == Some(3),
     );
     check(
         "opencode-go: month 33% used -> 67% left",
@@ -68,7 +102,7 @@ pub fn run_selftest() -> i32 {
 
     // 2. clinepass limits
     let cl_lim = parse_clinepass_limits(
-        &load_fixture(&usage_dir.join("clinepass-limits.json")),
+        &req_fixture(&usage_dir.join("clinepass-limits.json")),
         Some(now),
     );
     check(
@@ -91,12 +125,9 @@ pub fn run_selftest() -> i32 {
     );
 
     // 3. clinepass fallback
-    let cp_plan = load_fixture(&usage_dir.join("clinepass-plan.json"));
-    let cp_usages = load_fixture(&usage_dir.join("clinepass-usages.json"));
-    let cp_items = cp_usages
-        .get("items")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let cp_plan = req_fixture(&usage_dir.join("clinepass-plan.json"));
+    let cp_usages = req_fixture(&usage_dir.join("clinepass-usages.json"));
+    let cp_items = cp_usages.get("items").cloned().unwrap_or_else(|| json!([]));
     let cp = parse_clinepass(&cp_plan, &cp_items, Some(now));
     check(
         "clinepass fallback: derived windows are reported as an estimate, never as ok",
@@ -112,8 +143,8 @@ pub fn run_selftest() -> i32 {
 
     // 4. command-code
     let cc = parse_command_code(
-        &load_fixture(&usage_dir.join("command-code-credits.json")),
-        &load_fixture(&usage_dir.join("command-code-subscription.json")),
+        &req_fixture(&usage_dir.join("command-code-credits.json")),
+        &req_fixture(&usage_dir.join("command-code-subscription.json")),
         Some(now),
     );
     check(
@@ -137,7 +168,7 @@ pub fn run_selftest() -> i32 {
 
     // 5. claude-code
     let claude = parse_claude_code(
-        &load_fixture(&usage_dir.join("claude-code-usage.json")),
+        &req_fixture(&usage_dir.join("claude-code-usage.json")),
         Some("max".to_string()),
         Some(now),
         "claude-code",
@@ -163,7 +194,7 @@ pub fn run_selftest() -> i32 {
     );
 
     // 6. codex
-    let codex = parse_codex(&load_fixture(&usage_dir.join("codex-usage.json")), Some(now));
+    let codex = parse_codex(&req_fixture(&usage_dir.join("codex-usage.json")), Some(now));
     check(
         "codex: window names from limit_window_seconds",
         find_window(&codex, "5h").is_some() && find_window(&codex, "week").is_some(),
@@ -174,10 +205,13 @@ pub fn run_selftest() -> i32 {
     );
 
     // 7. malformed negative controls
-    let mal = load_fixture(&usage_dir.join("malformed.json"));
+    let mal = req_fixture(&usage_dir.join("malformed.json"));
     check(
         "negative control: malformed opencode-go -> unknown, no exception",
-        parse_opencode(&mal, Some(now)).get("status").and_then(|v| v.as_str()) == Some("unknown"),
+        parse_opencode(&mal, Some(now))
+            .get("status")
+            .and_then(|v| v.as_str())
+            == Some("unknown"),
     );
     check(
         "negative control: malformed clinepass-limits -> unknown, no exception",
@@ -209,7 +243,10 @@ pub fn run_selftest() -> i32 {
     );
     check(
         "negative control: malformed codex -> unknown, no exception",
-        parse_codex(&mal, Some(now)).get("status").and_then(|v| v.as_str()) == Some("unknown"),
+        parse_codex(&mal, Some(now))
+            .get("status")
+            .and_then(|v| v.as_str())
+            == Some("unknown"),
     );
 
     // 8. token scrub negative control
@@ -219,75 +256,138 @@ pub fn run_selftest() -> i32 {
         !scrubbed.contains("1234567890") && scrubbed.contains("<redacted>"),
     );
 
-    // 9. transcript fixtures
+    // 9. transcript fixtures (staged to temp dir with fixed mtime so checkout age never invalidates them)
     let transcripts_dir = usage_dir.join("transcripts");
-    if let Ok(tmp) = tempfile::tempdir() {
-        let scan_now: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 9, 23, 0, 0, 0).unwrap();
-        let claude_stats = scan_claude_stats(
-            scan_now,
-            Some(&transcripts_dir.join("claude")),
-            tmp.path(),
-            "claude-code",
-        );
-        check(
-            "claude scan: end-to-end history, models ranked by size",
-            claude_stats.get("available").and_then(|v| v.as_bool()) == Some(true)
-                && claude_stats
-                    .get("models")
+    match tempfile::tempdir() {
+        Err(_) => {
+            check("transcript selftest tempdir creation", false);
+        }
+        Ok(tmp) => {
+            let Some(scan_now) = Utc.with_ymd_and_hms(2026, 9, 23, 12, 0, 0).single() else {
+                eprintln!("FAIL   invalid fixed transcript timestamp");
+                return 1;
+            };
+            let staged_root = tmp.path().join("staged");
+            let state_root = tmp.path().join("state");
+            let staged_ok = stage_dir_with_mtime(&transcripts_dir, &staged_root, now).is_ok()
+                && fs::create_dir_all(&state_root).is_ok();
+            check("transcript fixtures staged with fixed mtime", staged_ok);
+
+            let claude_c = claude_contribution(&staged_root.join("claude/session-a.jsonl"), now);
+            let claude_toks: i64 = claude_c.days.values().map(|d| d.tokens).sum();
+            let claude_prompts: i64 = claude_c.days.values().map(|d| d.prompts).sum();
+            check(
+                "claude transcript: message.id deduplicated (1365 tokens, 2 prompts)",
+                claude_toks == 1365 && claude_prompts == 2,
+            );
+            let claude_stats = scan_claude_stats(
+                scan_now,
+                Some(&staged_root.join("claude")),
+                &state_root,
+                "claude-code",
+            );
+            check(
+                "claude scan: end-to-end history, models ranked by size",
+                claude_stats.get("available").and_then(|v| v.as_bool()) == Some(true)
+                    && claude_stats
+                        .get("models")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|m| !m.is_empty()),
+            );
+
+            let codex_c = codex_contribution(&staged_root.join("codex/rollout-1.jsonl"), now);
+            let codex_toks: i64 = codex_c
+                .as_ref()
+                .map(|c| c.days.values().map(|d| d.tokens).sum())
+                .unwrap_or(-1);
+            check(
+                "codex transcript: per-turn deltas summed (920 tokens)",
+                codex_toks == 920,
+            );
+            let codex_stats =
+                scan_codex_stats(scan_now, Some(&staged_root.join("codex")), &state_root);
+            check(
+                "codex scan: end-to-end history from rollout fixtures",
+                codex_stats.get("available").and_then(|v| v.as_bool()) == Some(true)
+                    && codex_stats
+                        .get("totals")
+                        .and_then(|t| t.get("tokens"))
+                        .and_then(|v| v.as_i64())
+                        == Some(920),
+            );
+            let local_limits = codex_local_rate_limits(scan_now, Some(&staged_root.join("codex")));
+            check(
+                "codex local rate limits: reads windows from rollout fixtures",
+                local_limits
+                    .get("windows")
                     .and_then(|v| v.as_array())
-                    .is_some_and(|m| !m.is_empty()),
-        );
-        let codex_stats = scan_codex_stats(scan_now, Some(&transcripts_dir.join("codex")), tmp.path());
-        check(
-            "codex scan: end-to-end history from rollout fixtures",
-            codex_stats.get("available").and_then(|v| v.as_bool()) == Some(true),
-        );
-        let cc_stats = scan_command_code_stats(
-            scan_now,
-            Some(&transcripts_dir.join("command-code")),
-            tmp.path(),
-        );
-        check(
-            "command-code scan: end-to-end history from a rollout tree",
-            cc_stats.get("available").and_then(|v| v.as_bool()) == Some(true),
-        );
-        let cline_stats = scan_cline_stats(
-            scan_now,
-            Some(&transcripts_dir.join("clinepass")),
-            tmp.path(),
-        );
-        check(
-            "cline scan: end-to-end history from a session directory",
-            cline_stats.get("available").and_then(|v| v.as_bool()) == Some(true),
-        );
-        let empty_dir = tmp.path().join("empty");
-        let empty_state = tmp.path().join("empty-state");
-        let _ = std::fs::create_dir_all(&empty_dir);
-        let _ = std::fs::create_dir_all(&empty_state);
-        let empty_stats =
-            scan_claude_stats(scan_now, Some(&empty_dir), &empty_state, "claude-code");
-        check(
-            "negative control: an empty transcript tree reports available=false, not zeroes",
-            empty_stats.get("available").and_then(|v| v.as_bool()) == Some(false),
-        );
-        // Verify checkpoints & messages negative controls directly
-        let cc_ckpt = transcripts_dir.join("command-code/aaaa-bbbb.checkpoints.jsonl");
-        if cc_ckpt.is_file() {
-            let c = command_code_contribution(&cc_ckpt, scan_now);
+                    .is_some_and(|w| !w.is_empty()),
+            );
+            let empty_codex_dir = tmp.path().join("codex-empty-only");
+            let empty_rollout = staged_root.join("codex/rollout-empty.jsonl");
+            let empty_rollout_ok = empty_rollout.is_file()
+                && fs::create_dir_all(&empty_codex_dir).is_ok()
+                && fs::copy(&empty_rollout, empty_codex_dir.join("rollout-empty.jsonl")).is_ok();
+            let empty_limits = codex_local_rate_limits(scan_now, Some(&empty_codex_dir));
+            check(
+                "negative control: empty rollout carries no local rate-limit windows",
+                empty_rollout_ok
+                    && empty_limits
+                        .get("windows")
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|w| w.is_empty()),
+            );
+
+            let cc_stats = scan_command_code_stats(
+                scan_now,
+                Some(&staged_root.join("command-code")),
+                &state_root,
+            );
+            check(
+                "command-code scan: end-to-end history from a rollout tree (1820 tokens)",
+                cc_stats.get("available").and_then(|v| v.as_bool()) == Some(true)
+                    && cc_stats
+                        .get("totals")
+                        .and_then(|t| t.get("tokens"))
+                        .and_then(|v| v.as_i64())
+                        == Some(1820),
+            );
+            let cline_stats =
+                scan_cline_stats(scan_now, Some(&staged_root.join("clinepass")), &state_root);
+            check(
+                "cline scan: end-to-end history from a session directory",
+                cline_stats.get("available").and_then(|v| v.as_bool()) == Some(true),
+            );
+            let empty_dir = tmp.path().join("empty");
+            let empty_state = tmp.path().join("empty-state");
+            let _ = fs::create_dir_all(&empty_dir);
+            let _ = fs::create_dir_all(&empty_state);
+            let empty_stats =
+                scan_claude_stats(scan_now, Some(&empty_dir), &empty_state, "claude-code");
+            check(
+                "negative control: an empty transcript tree reports available=false, not zeroes",
+                empty_stats.get("available").and_then(|v| v.as_bool()) == Some(false),
+            );
+            let cc_ckpt = staged_root.join("command-code/aaaa-bbbb.checkpoints.jsonl");
+            let cc_ckpt_c = command_code_contribution(&cc_ckpt, scan_now);
             check(
                 "negative control: a checkpoints file contributes no day and no model",
-                c.days.is_empty() && c.models.is_empty(),
+                cc_ckpt.is_file() && cc_ckpt_c.days.is_empty() && cc_ckpt_c.models.is_empty(),
             );
-        }
-        let cline_msgs = transcripts_dir.join("clinepass/1790017816235_k9ukm.messages.json");
-        if cline_msgs.is_file() {
-            let c = cline_contribution(&cline_msgs, scan_now);
+            let cline_msgs = staged_root.join("clinepass/1790017816235_k9ukm.messages.json");
+            let cline_msgs_c = cline_contribution(&cline_msgs, scan_now);
             check(
                 "negative control: a Cline transcript file contributes nothing, so nothing double counts",
-                c.days.is_empty() && c.models.is_empty(),
+                cline_msgs.is_file()
+                    && cline_msgs_c.days.is_empty()
+                    && cline_msgs_c.models.is_empty(),
+            );
+            let unknown_stats = stats_for("no-such-provider", scan_now, &empty_state, None);
+            check(
+                "negative control: unknown provider stats reports available=false",
+                unknown_stats.get("available").and_then(|v| v.as_bool()) == Some(false),
             );
         }
-        let _ = codex_local_rate_limits(scan_now, Some(&transcripts_dir.join("codex")));
     }
 
     // 10. provider definitions
@@ -300,7 +400,7 @@ pub fn run_selftest() -> i32 {
         specs.len() == 5 && errs.is_empty(),
     );
     for spec in &specs {
-        let resp = load_fixture(&resp_dir.join(format!("{}.json", spec.id)));
+        let resp = req_fixture(&resp_dir.join(format!("{}.json", spec.id)));
         let parsed = parse_definition(spec, &resp, Some(now));
         check(
             &format!("definition {}: parses fixture response to ok", spec.id),
@@ -328,6 +428,10 @@ pub fn run_selftest() -> i32 {
         );
     }
 
-    println!("selftest: {failures} failure(s)");
-    if failures > 0 { 1 } else { 0 }
+    println!("selftest: {} failure(s)", failures.get());
+    if failures.get() > 0 {
+        1
+    } else {
+        0
+    }
 }

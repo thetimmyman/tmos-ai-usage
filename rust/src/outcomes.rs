@@ -1,16 +1,18 @@
 //! Observed task activity, computed from a single private schema-v3 snapshot.
 //! This path never ingests an event or supplies certified comparison evidence.
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use crate::private_file::{self, LockMode, ReadMode};
+use crate::schema::{is_hex64, iso, parse_utc_aware, sha256_hex};
+use crate::tasks::ledger::MAX_LEDGER_BYTES;
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{File, OpenOptions},
-    io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
+
+const MAX_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 
 const PROVIDERS: [&str; 6] = [
     "claude-code",
@@ -55,11 +57,18 @@ impl TryFrom<String> for Status {
     }
 }
 
+fn parse_aware_dt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+    let raw = String::deserialize(d)?;
+    parse_utc_aware(&raw).ok_or_else(|| serde::de::Error::custom("invalid timestamp"))
+}
+
 #[derive(Deserialize)]
 struct Task {
     provider: String,
     cohort: String,
+    #[serde(deserialize_with = "parse_aware_dt")]
     started_at: DateTime<Utc>,
+    #[serde(deserialize_with = "parse_aware_dt")]
     last_event_at: DateTime<Utc>,
     status: Status,
     turns: u64,
@@ -75,7 +84,7 @@ struct Task {
 }
 
 fn finalized<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    DateTime::<Utc>::deserialize(d).map(|_| ())
+    parse_aware_dt(d).map(|_| ())
 }
 
 #[derive(Deserialize)]
@@ -88,50 +97,31 @@ struct Receipt {
     semantic_acceptance: bool,
     verification_sha256: String,
     attestation_sha256: String,
-    #[serde(rename = "accepted_at")]
+    #[serde(rename = "accepted_at", deserialize_with = "parse_aware_dt")]
     _accepted: DateTime<Utc>,
     #[serde(flatten)]
     _other: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
-fn hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
-pub(crate) fn private(path: &Path) -> Option<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-        return None;
-    }
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).ok()?;
-    Some(data)
-}
-
 fn check_receipt(dir: &Path, key: &str, digest: &str) -> Option<()> {
-    if !hex64(digest) || !dir.symlink_metadata().ok()?.is_dir() {
+    if !is_hex64(digest) || !dir.symlink_metadata().ok()?.is_dir() {
         return None;
     }
-    let data = private(&dir.join(format!("{digest}.bin")))?;
-    if format!("{:x}", Sha256::digest(&data)) != digest {
+    let data =
+        private_file::read_private_bounded(&dir.join(format!("{digest}.bin")), MAX_EVIDENCE_BYTES)
+            .ok()?;
+    if sha256_hex(&data) != digest {
         return None;
     }
     let receipt: Receipt = serde_json::from_slice(&data).ok()?;
     (receipt.schema_version == 1
-        && format!("{:x}", Sha256::digest(receipt.task_id.as_bytes())) == key
+        && sha256_hex(receipt.task_id.as_bytes()) == key
         && !receipt.model_run_id.is_empty()
         && !receipt.reviewer.trim().is_empty()
         && receipt.blocking_checks_passed
         && receipt.semantic_acceptance
-        && hex64(&receipt.verification_sha256)
-        && hex64(&receipt.attestation_sha256))
+        && is_hex64(&receipt.verification_sha256)
+        && is_hex64(&receipt.attestation_sha256))
     .then_some(())
 }
 
@@ -170,34 +160,6 @@ struct Observed {
     cohorts: BTreeMap<String, Counts>,
 }
 
-fn utc(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(
-        if t.timestamp_subsec_micros() == 0 {
-            SecondsFormat::Secs
-        } else {
-            SecondsFormat::Micros
-        },
-        true,
-    )
-}
-
-fn read_lock(directory: &Path) -> Option<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(directory.join("outcome-ledger.json.lock"))
-        .ok()?;
-    if !lock.metadata().ok()?.is_file() {
-        return None;
-    }
-    File::lock_shared(&lock).ok()?;
-    Some(lock)
-}
-
 /// The scheduled importer holds the ingest lock and has just published its
 /// index. Only take the shortcut if every file is accounted for. Otherwise
 /// let the importer classify missing, pending, rejected and interrupted files.
@@ -205,9 +167,13 @@ pub fn stable_inbox(directory: &Path, now: DateTime<Utc>) -> Option<()> {
     const MAX_FILES: usize = 1_000;
     const MAX_FILE: u64 = 10 * 1024 * 1024;
     const MAX_TOTAL: u64 = 100 * 1024 * 1024;
-    let index: Value = serde_json::from_slice(&private(
-        &directory.join("outcome-ingest-index.json"),
-    )?)
+    let index: Value = serde_json::from_slice(
+        &private_file::read_private_bounded(
+            &directory.join("outcome-ingest-index.json"),
+            MAX_INDEX_BYTES,
+        )
+        .ok()?,
+    )
     .ok()?;
     if index["version"] != 1 || !index["cursor"].is_string() {
         return None;
@@ -217,15 +183,16 @@ pub fn stable_inbox(directory: &Path, now: DateTime<Utc>) -> Option<()> {
         return None;
     }
     let inbox = directory.join("outcome-events");
-    if !inbox.symlink_metadata().ok()?.is_dir() {
-        return None;
-    }
+    private_file::check_dir(&inbox, false, false).ok()?;
     let mut remaining = MAX_TOTAL;
     let mut seen = 0;
     for entry in inbox.read_dir().ok()? {
         let entry = entry.ok()?;
         let path = entry.path();
-        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")) {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+        {
             continue;
         }
         let name = path.file_name()?.to_str()?;
@@ -237,23 +204,14 @@ pub fn stable_inbox(directory: &Path, now: DateTime<Utc>) -> Option<()> {
         if row["status"] != "complete" || !entry.file_type().ok()?.is_file() {
             return None;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .ok()?;
         let limit = remaining.min(MAX_FILE);
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > limit {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        let read = file.take(limit + 1).read_to_end(&mut bytes).ok()? as u64;
-        if read == 0 || read > limit || read != meta.len() {
+        let bytes = private_file::read_bounded(&path, limit as usize, ReadMode::Regular).ok()?;
+        let read = bytes.len() as u64;
+        if read == 0 || read > limit {
             return None;
         }
         remaining -= read;
-        if row["sha256"].as_str()? != format!("{:x}", Sha256::digest(&bytes)) {
+        if row["sha256"].as_str()? != sha256_hex(&bytes) {
             return None;
         }
         for line in bytes.split(|c| matches!(c, b'\r' | b'\n')) {
@@ -273,10 +231,25 @@ pub fn stable_inbox(directory: &Path, now: DateTime<Utc>) -> Option<()> {
 /// but a historical request affects only the providers whose tasks changed.
 pub fn summarize(directory: &Path, end: DateTime<Utc>) -> Option<Value> {
     let start = end.checked_sub_signed(Duration::days(30))?;
-    let _lock = read_lock(directory)?;
-    let ledger: Ledger =
-        serde_json::from_slice(&private(&directory.join("outcome-ledger.json"))?).ok()?;
-    if ledger.schema_version != 3 || ledger.events.iter().any(|(k, v)| !hex64(k) || !hex64(v)) {
+    let _lock = private_file::lock_file(
+        &directory.join("outcome-ledger.json.lock"),
+        LockMode::Shared,
+    )
+    .ok()?;
+    let ledger: Ledger = serde_json::from_slice(
+        &private_file::read_private_bounded(
+            &directory.join("outcome-ledger.json"),
+            MAX_LEDGER_BYTES,
+        )
+        .ok()?,
+    )
+    .ok()?;
+    if ledger.schema_version != 3
+        || ledger
+            .events
+            .iter()
+            .any(|(k, v)| !is_hex64(k) || !is_hex64(v))
+    {
         return None;
     }
     let evidence = directory.join("outcome-ledger.json.evidence");
@@ -287,7 +260,7 @@ pub fn summarize(directory: &Path, end: DateTime<Utc>) -> Option<Value> {
         .collect();
     for (key, t) in &ledger.tasks {
         let row = providers.get_mut(t.provider.as_str())?;
-        if !hex64(key)
+        if !is_hex64(key)
             || t.last_event_at < t.started_at
             || (matches!(t.status, Status::Validated) && t.validation_evidence.is_empty())
         {
@@ -309,7 +282,7 @@ pub fn summarize(directory: &Path, end: DateTime<Utc>) -> Option<Value> {
             row.cohorts.entry(t.cohort.clone()).or_default().add(t)?;
         }
     }
-    let interval = json!({"start":utc(start),"end":utc(end),"semantics":"half-open"});
+    let interval = json!({"start":iso(start),"end":iso(end),"semantics":"half-open"});
     let mut result = json!({});
     for (provider, row) in providers {
         if !row.later_state {

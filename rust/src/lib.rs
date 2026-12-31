@@ -8,18 +8,34 @@ pub mod http_guard;
 pub mod outcomes;
 pub mod parsers;
 pub mod pi_activity;
+#[cfg(unix)]
+pub mod pilotdeck;
+#[cfg(unix)]
+pub mod private_file;
 pub mod ranking;
+#[cfg(unix)]
+pub mod report;
 #[cfg(unix)]
 pub mod reports;
 pub mod schema;
 pub mod selftest;
+#[cfg(unix)]
+pub mod setup;
 pub mod sqlite;
 pub mod stats;
+#[cfg(unix)]
+pub mod tasks;
+#[cfg(all(test, unix))]
+#[path = "../tests/common/mod.rs"]
+pub(crate) mod test_exec;
 
 use crate::collectors::{
-    collect_extra_account, load_extra_accounts, run_builtin_collector, BUILTIN_IDS,
+    collect_extra_account, load_extra_accounts, run_builtin_collector, ExtraAccountSpec,
+    BUILTIN_IDS,
 };
-use crate::definitions::{collect_definition, definition_failure, load_definitions};
+use crate::definitions::{
+    collect_definition, definition_failure, load_definitions, DefinitionSpec,
+};
 use crate::http_guard::HttpError;
 use crate::schema::{document_totals, iso, now_utc, unknown, SCHEMA_VERSION};
 use crate::stats::{no_stats, stats_for};
@@ -28,12 +44,31 @@ use std::path::Path;
 use std::time::Instant;
 
 /// Collect all built-in providers, extra accounts, and definition-based providers into one
-/// merged JSON document matching `usage_collector.py::collect_all`.
+/// merged JSON document.
 pub fn collect_all(only: Option<&[String]>, local_stats: bool, state_dir: &Path) -> Value {
+    let (specs, definition_rows) = load_definitions(None, &BUILTIN_IDS);
+    let extra_accounts = load_extra_accounts(None);
+    collect_all_loaded(
+        only,
+        local_stats,
+        state_dir,
+        &specs,
+        definition_rows,
+        &extra_accounts,
+    )
+}
+
+pub fn collect_all_loaded(
+    only: Option<&[String]>,
+    local_stats: bool,
+    state_dir: &Path,
+    specs: &[DefinitionSpec],
+    definition_rows: Vec<Value>,
+    extra_accounts: &[ExtraAccountSpec],
+) -> Value {
     let mut providers: Vec<Value> = Vec::new();
     let now = now_utc();
     let def_reason = "definition-based provider: TMOS reads no local transcript for it";
-    let (specs, definition_rows) = load_definitions(None, &BUILTIN_IDS);
 
     let matches_only = |id: &str| -> bool {
         match only {
@@ -82,12 +117,9 @@ pub fn collect_all(only: Option<&[String]>, local_stats: bool, state_dir: &Path)
                 "api",
                 "unknown",
             ),
-            Err(HttpError::Timeout(msg)) => unknown(
-                name,
-                &format!("TimeoutError: {msg}"),
-                "api",
-                "error",
-            ),
+            Err(HttpError::Timeout(msg)) => {
+                unknown(name, &format!("TimeoutError: {msg}"), "api", "error")
+            }
             Err(other) => unknown(name, &other.to_string(), "api", "error"),
         };
         let elapsed_ms = started.elapsed().as_millis() as i64;
@@ -103,14 +135,14 @@ pub fn collect_all(only: Option<&[String]>, local_stats: bool, state_dir: &Path)
         providers.push(row);
     }
 
-    for spec in load_extra_accounts(None) {
+    for spec in extra_accounts {
         if !matches_only(&spec.id) {
             continue;
         }
-        providers.push(collect_extra_account(&spec, now, state_dir, local_stats));
+        providers.push(collect_extra_account(spec, now, state_dir, local_stats));
     }
 
-    for spec in &specs {
+    for spec in specs {
         if !matches_only(&spec.id) {
             continue;
         }
@@ -122,11 +154,9 @@ pub fn collect_all(only: Option<&[String]>, local_stats: bool, state_dir: &Path)
                 &format!("HTTP {code} from the definition endpoint"),
                 "unknown",
             ),
-            Err(HttpError::Network(msg)) => definition_failure(
-                spec,
-                &format!("network unreachable ({msg})"),
-                "unknown",
-            ),
+            Err(HttpError::Network(msg)) => {
+                definition_failure(spec, &format!("network unreachable ({msg})"), "unknown")
+            }
             Err(other) => definition_failure(spec, &other.to_string(), "error"),
         };
         let elapsed_ms = started.elapsed().as_millis() as i64;
