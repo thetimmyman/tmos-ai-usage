@@ -14,24 +14,21 @@ JSON
 cat > "$testdir/state/usage.json" <<'JSON'
 {"comparison_mode":"activity","providers":[{"provider":"claude-code-2"},{"provider":"antigravity-2"}]}
 JSON
-cat > "$testdir/collector.py" <<'PY'
-#!/usr/bin/env python3
-import json, os, pathlib, time
-p = pathlib.Path(os.environ['TMOS_USAGE_STATE_DIR'])
-settings = json.loads((p/'subscriptions.json').read_text()) if (p/'subscriptions.json').exists() else {}
-time.sleep(.6)
-rows = []
-for provider, default in [('claude-code-2',200),('antigravity-2',20),('opencode-go',10)]:
-    saved = settings.get(provider, {})
-    fee = saved.get('amount_usd', default)
-    cycle = saved.get('cycle', 'month')
-    turns = None if provider == 'antigravity-2' else 10
-    rows.append({'provider':provider,'activity':{'observed_turns':turns,'window_days':30,'price':{'amount_usd':fee,'monthly_usd':fee if cycle == 'month' else fee / 12,'cycle':cycle}}})
-tmp=p/'next.json'
-tmp.write_text(json.dumps({'comparison_mode':'activity','providers':rows}))
-os.replace(tmp,p/'usage.json')
-PY
-chmod +x "$testdir/collector.py"
+cat > "$testdir/collector" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$TMOS_USAGE_STATE_DIR"
+settings='{}'
+[[ ! -e subscriptions.json ]] || settings=$(<subscriptions.json)
+sleep .6
+jq -n --argjson saved "$settings" '{comparison_mode: "activity", providers: [
+    (["claude-code-2", 200, 10], ["antigravity-2", 20, null], ["opencode-go", 10, 10]) as [$id, $fee, $turns]
+    | ($saved[$id].amount_usd // $fee) as $amount | ($saved[$id].cycle // "month") as $cycle
+    | {provider: $id, activity: {observed_turns: $turns, window_days: 30, price: {
+        amount_usd: $amount, monthly_usd: (if $cycle == "month" then $amount else $amount / 12 end), cycle: $cycle}}}]}' > next.json
+mv next.json usage.json
+SH
+chmod +x "$testdir/collector"
 cat > "$testdir/shell.qml" <<'QML'
 import QtQuick
 import QtTest
@@ -99,13 +96,11 @@ ShellRoot {
     }
 }
 QML
-env -u WAYLAND_DISPLAY QT_QPA_PLATFORM=offscreen TMOS_USAGE_STATE_DIR="$testdir/state" TMOS_USAGE_ACCOUNTS_FILE="$testdir/accounts.json" TMOS_USAGE_COLLECTOR="$testdir/collector.py" timeout 15 quickshell -p "$testdir" --no-color > "$testdir/log" 2>&1 || { cat "$testdir/log"; exit 1; }
+env -u WAYLAND_DISPLAY QT_QPA_PLATFORM=offscreen TMOS_USAGE_STATE_DIR="$testdir/state" TMOS_USAGE_ACCOUNTS_FILE="$testdir/accounts.json" TMOS_USAGE_COLLECTOR="$testdir/collector" timeout 15 quickshell -p "$testdir" --no-color > "$testdir/log" 2>&1 || { cat "$testdir/log"; exit 1; }
 if grep -E 'ERROR|ReferenceError|TypeError|Unable to assign|Binding loop|is not defined|Cannot assign|Failed to load' "$testdir/log"; then exit 1; fi
 grep PRICE_SAVE_RUNTIME_OK "$testdir/log"
-python3 - "$testdir/state/subscriptions.json" <<'PY'
-import json,sys
-s=json.load(open(sys.argv[1]))
-assert s['claude-code-2']['amount_usd']==212 and s['claude-code-2']['cycle']=='month'
-assert s['antigravity-2']['amount_usd']==1234.56 and s['antigravity-2']['cycle']=='year'
-assert set(s) == {'claude-code-2', 'antigravity-2'}, 'Saving secondary accounts must not write another provider'
-PY
+# Saving secondary accounts must not write another provider.
+jq -e 'keys == ["antigravity-2", "claude-code-2"]
+    and ."claude-code-2".amount_usd == 212 and ."claude-code-2".cycle == "month"
+    and ."antigravity-2".amount_usd == 1234.56 and ."antigravity-2".cycle == "year"' \
+    "$testdir/state/subscriptions.json" >/dev/null || { echo 'FAIL saved prices'; exit 1; }

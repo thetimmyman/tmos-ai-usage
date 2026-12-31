@@ -79,7 +79,7 @@ Two halves, deliberately:
 
 | Half | What it is | What it may do |
 | --- | --- | --- |
-| `collector/usage_collector.py` | python3, standard library only | reads first-party usage endpoints or delegates read-only checks to the official CLI; writes one file |
+| `tmos-ai-usage` (via `bin/run-collector`) | native Rust binary | reads first-party usage endpoints or delegates read-only checks to the official CLI; writes one file |
 | the QML | Quickshell plugin | reads that one file. **No network, no credentials, no endpoints in the shell process.** |
 
 Every number on screen can be traced to a line in the collector. A number the collector could not
@@ -89,33 +89,27 @@ read is absent, not guessed; a number it derived is labelled `estimate` and says
 
 ```sh
 omarchy plugin add https://github.com/thetimmyman/tmos-ai-usage --enable
+cd ~/.config/omarchy/plugins/tmos.usage && ./scripts/build.sh
 ```
 
-On install the collector starts within a few seconds and runs every five minutes after that. Its
-cache is `~/.local/state/tmos-ai-usage/usage.json`; the panel reads that file and never makes a
-network request of its own. `TMOS_USAGE_STATE_DIR` moves both halves if you want the state
-elsewhere.
+The programs are written in Rust and built on your machine. You need stable Rust and the
+SQLite development files; the build takes about a minute.
 
-To run the native local history scanner, build it inside the plugin checkout
-with stable Rust and the SQLite development libraries installed.
+**After every update, build again:**
 
 ```sh
-cargo build --manifest-path rust/Cargo.toml --locked --release --bin usage-stats
-install -m 755 rust/target/release/usage-stats bin/usage-stats
+omarchy plugin update tmos.usage
+cd ~/.config/omarchy/plugins/tmos.usage && ./scripts/build.sh
 ```
 
-The usual launcher picks up the executable on the next refresh. It reads
-Codex, Claude Code, Cline, Command Code, OpenCode Go and Antigravity histories
-under the collection lock. It also summarizes observed tasks from a single ledger
-snapshot. On refresh it checks the request ledger and returns a new summary
-only when the current file is missing, unreadable or stale. The collector
-keeps the prior summary when the private ledger cannot be read.
-For Cline, the same executable validates the saved checkpoint once, merges each
-page by hashed record ID and saves the checkpoint once per refresh. The existing
-HTTP client retains the API key. A failed page preserves the last usable cursor.
-The full collector continues to assemble quota, billing and X-Ray data.
-Removing the executable restores the built-in readers.
-Rebuild the scanner when updating the plugin.
+`omarchy plugin update` only fetches the source. If the source of the programs changed, the
+panel stops refreshing and says *The programs are older than this plugin version* until you
+have run `./scripts/build.sh`. It keeps showing the last reading meanwhile.
+
+Once built, the collector starts within a few seconds and runs every five minutes
+after that. Its cache is `~/.local/state/tmos-ai-usage/usage.json`; the panel reads
+that file and never makes a network request of its own. `TMOS_USAGE_STATE_DIR` moves
+both halves if you want the state elsewhere.
 
 Open the budget dropdown: the first visit opens the setup guide and initializes
 private local folders. You can reopen it with **Set up AI Usage · start here**,
@@ -215,8 +209,8 @@ the release gate keep a run offline and deterministic.
 ### Writing and testing one
 
 ```sh
-python3 collector/usage_collector.py --list-providers   # every provider, and where each comes from
-python3 collector/usage_collector.py --probe acme       # read that one now, and say what it saw
+bin/run-collector --list-providers   # every provider, and where each comes from
+bin/run-collector --probe acme       # read that one now, and say what it saw
 ```
 
 `--probe` prints the credential source (never its secret), whether that source is readable, the endpoint it
@@ -284,8 +278,8 @@ exactly why they stay code — and why "any provider" would be an over-claim:
   the `kind: map` example above.
 
 So: a provider that publishes a simple usage or balance JSON at one endpoint can be added as data.
-A provider that needs any of the second half of that table needs a reader in
-`collector/usage_collector.py` — and that is a deliberate boundary, not a gap. X-RAY reporting,
+A provider that needs any of the second half of that table needs a built-in adapter in
+`rust/` (`tmos-ai-usage`) — and that is a deliberate boundary, not a gap. X-RAY reporting,
 private invoice history and explicit task-outcome capture are documented below.
 
 ## Usage
@@ -322,9 +316,9 @@ private invoice history and explicit task-outcome capture are documented below.
 
 ## External dependencies
 
-- `python3` (standard library only — no pip packages) for the collector.
+- Stable Rust and the SQLite development files, to build the programs.
 - `quickshell` / Omarchy Quattro, which provides the plugin runtime.
-- Optional task capture uses Bash and GNU `readlink` (coreutils), normally included with Omarchy.
+- Bash, GNU coreutils and findutils for the launchers, normally included with Omarchy.
 - Optional Pi observation requires Pi 0.87+ and the [native event writer](integration/pi/README.md#installation).
 - Node.js is used by the developer test suite; the core collector has no Node dependency.
 
@@ -389,9 +383,9 @@ Omarchy manifest. Version 0.3.2 refuses redirects and bounds response size on cr
 [submitted for review](https://github.com/omacom/omarchy-plugin-marketplace/issues/8574).
 Marketplace approval is separate from the tested source release. For later listing
 updates, use the [plugin verification/update form](https://github.com/omacom/omarchy-plugin-marketplace/issues/new?template=verify-plugin.yml)
-and provide the exact target commit. For a git-managed local installation, use
-`omarchy plugin update tmos.usage`; `omarchy plugin validate <plugin-folder>` checks
-the manifest. See the [publishing guide](https://plugins.omarchy.org/publish.html)
+and provide the exact target commit. For a git-managed local installation, use `omarchy plugin update tmos.usage` and
+then run `./scripts/build.sh` inside the plugin folder;
+`omarchy plugin validate <plugin-folder>` checks the manifest. See the [publishing guide](https://plugins.omarchy.org/publish.html)
 for the marketplace review process.
 
 For captured runs, labelled checks, and explicit accept/fail decisions in the native dashboard, see [Task evidence review](TASK-REVIEW.md).

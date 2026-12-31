@@ -7,7 +7,8 @@ trap 'rm -rf "$testdir"' EXIT
 mkdir -p "$testdir/home"
 ln -s "$PWD" "$testdir/Usage"
 for part in /usr/share/omarchy/shell/*/; do ln -s "$part" "$testdir/$(basename "$part")"; done
-printf 'import sys\nsys.exit(0)\n' > "$testdir/collector.py"
+printf '#!/bin/sh\nexit 0\n' > "$testdir/collector"
+chmod +x "$testdir/collector"
 cat > "$testdir/shell.qml" <<'QML'
 import QtQuick
 import Quickshell
@@ -63,17 +64,36 @@ ShellRoot {
 }
 QML
 env -u WAYLAND_DISPLAY -u PI_CODING_AGENT_DIR HOME="$testdir/home" QT_QPA_PLATFORM=offscreen \
-    TMOS_USAGE_STATE_DIR="$testdir/home/.local/state/tmos-ai-usage" TMOS_USAGE_COLLECTOR="$testdir/collector.py" \
+    TMOS_USAGE_STATE_DIR="$testdir/home/.local/state/tmos-ai-usage" TMOS_USAGE_COLLECTOR="$testdir/collector" \
     timeout 15 quickshell -p "$testdir" --no-color > "$testdir/log" 2>&1 || { cat "$testdir/log"; exit 1; }
 if grep -E 'ERROR|ReferenceError|TypeError|Unable to assign|Binding loop|is not defined|Cannot assign|Failed to load' "$testdir/log"; then exit 1; fi
 grep SETUP_RUNTIME_OK "$testdir/log"
 HOME="$testdir/home" "$testdir/home/.local/bin/tmos-ai-task" review > "$testdir/tasks.json"
-python3 - "$testdir/home" "$testdir/tasks.json" <<'PY'
-import json,sys
-from pathlib import Path
-home=Path(sys.argv[1]); state=home/'.local/state/tmos-ai-usage'
-assert json.loads((state/'setup.json').read_text())['completed'] is True
-assert not (state/'subscriptions.json').exists(), 'setup must not invent subscription prices'
-assert not (home/'.pi/agent/extensions/tmos-ai-usage').exists(), 'Pi is opt-in'
-assert json.loads(Path(sys.argv[2]).read_text())['tasks']==[]
-PY
+state="$testdir/home/.local/state/tmos-ai-usage"
+jq -e '.completed == true' "$state/setup.json" >/dev/null || { echo 'FAIL setup not completed'; exit 1; }
+[[ ! -e "$state/subscriptions.json" ]] || { echo 'FAIL setup must not invent subscription prices'; exit 1; }
+[[ ! -e "$testdir/home/.pi/agent/extensions/tmos-ai-usage" ]] || { echo 'FAIL Pi is opt-in'; exit 1; }
+jq -e '.tasks == []' "$testdir/tasks.json" >/dev/null || { echo 'FAIL new review queue is not empty'; exit 1; }
+
+# The plugin was updated or copied but never built: the panel must name the command that helps.
+unbuilt="$testdir/unbuilt"
+mkdir -p "$unbuilt/Usage/bin"
+cp -- *.qml *.js "$unbuilt/Usage/"
+cp bin/launch.sh bin/run-setup "$unbuilt/Usage/bin/"
+for part in /usr/share/omarchy/shell/*/; do ln -s "$part" "$unbuilt/$(basename "$part")"; done
+cat > "$unbuilt/shell.qml" <<'QML'
+import QtQuick
+import Quickshell
+import "Usage"
+ShellRoot {
+    UsageSource { id: source; Component.onCompleted: setupAction('status') }
+    Timer {
+        interval: 50; repeat: true; running: true
+        onTriggered: if (source.setupLoaded) { console.log('SETUP_ERROR ' + source.setupError); Qt.quit(); }
+    }
+}
+QML
+env -u WAYLAND_DISPLAY HOME="$testdir" QT_QPA_PLATFORM=offscreen \
+    timeout 15 quickshell -p "$unbuilt" --no-color > "$unbuilt/log" 2>&1 || { cat "$unbuilt/log"; exit 1; }
+grep -F 'SETUP_ERROR The programs are not built yet. Run scripts/build.sh in ~/unbuilt/Usage' "$unbuilt/log" ||
+    { cat "$unbuilt/log"; exit 1; }

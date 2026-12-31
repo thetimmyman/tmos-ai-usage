@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -22,12 +22,10 @@ use tmos_ai_usage::parsers::{
     parse_clinepass_limits, parse_codex, parse_command_code, parse_opencode,
 };
 use tmos_ai_usage::pi_activity;
-use tmos_ai_usage::ranking::{
-    attach_subscription_value, headroom_tone, rank_activity, rank_providers, tightest_headroom,
-};
-use tmos_ai_usage::schema::{
-    document_totals, iso, parse_iso_str, read_json, scrub, window, window_for_duration,
-};
+use tmos_ai_usage::ranking::{headroom_tone, rank_activity, rank_providers, tightest_headroom};
+#[cfg(unix)]
+use tmos_ai_usage::report::subscription;
+use tmos_ai_usage::schema::{document_totals, iso, read_json, scrub, window, window_for_duration};
 use tmos_ai_usage::stats::{
     claude_contribution, cline_contribution, codex_contribution, codex_local_rate_limits,
     command_code_contribution, scan_claude_stats, scan_cline_stats, scan_codex_stats,
@@ -177,7 +175,10 @@ fn test_malformed_and_scrub_and_window_helpers() {
     assert_eq!(parse_opencode(&mal, Some(now))["status"], "unknown");
     assert_eq!(parse_clinepass_limits(&mal, Some(now))["status"], "unknown");
     assert_eq!(parse_clinepass(&mal, &mal, Some(now))["status"], "unknown");
-    assert_eq!(parse_command_code(&mal, &mal, Some(now))["status"], "unknown");
+    assert_eq!(
+        parse_command_code(&mal, &mal, Some(now))["status"],
+        "unknown"
+    );
     assert_eq!(
         parse_claude_code(&mal, None, Some(now), "claude-code")["status"],
         "unknown"
@@ -221,7 +222,8 @@ fn test_malformed_and_scrub_and_window_helpers() {
 #[test]
 fn test_provider_definitions_valid_and_rejected() {
     let now = fixed_now();
-    let (specs, errs) = load_definitions(Some(&[fixtures_root().join("providers.d")]), &BUILTIN_IDS);
+    let (specs, errs) =
+        load_definitions(Some(&[fixtures_root().join("providers.d")]), &BUILTIN_IDS);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert_eq!(specs.len(), 5);
 
@@ -236,7 +238,10 @@ fn test_provider_definitions_valid_and_rejected() {
             assert!(parsed["balance"]["funded"].is_number());
         }
         if spec.id == "orbital" {
-            assert!(parsed["note"].as_str().unwrap().contains("week:rate_limited"));
+            assert!(parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("week:rate_limited"));
         }
     }
 
@@ -278,38 +283,63 @@ fn test_provider_definitions_valid_and_rejected() {
 
 // ------------------------------------------------------------------ 3. Local Transcript & SQLite Scanners
 
+fn stage_tree_with_mtime(src: &std::path::Path, dst: &std::path::Path, stamp: DateTime<Utc>) {
+    fs::create_dir_all(dst).unwrap();
+    let mtime =
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(stamp.timestamp().max(0) as u64);
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            stage_tree_with_mtime(&sp, &dp, stamp);
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp).unwrap();
+            fs::File::open(&dp).unwrap().set_modified(mtime).unwrap();
+        }
+    }
+}
+
 #[test]
 fn test_transcript_scanners_and_caching() {
     let tmp = TempDir::new().unwrap();
-    let scan_now = Utc.with_ymd_and_hms(2026, 9, 23, 0, 0, 0).unwrap();
-    let tdir = fixtures_root().join("usage/transcripts");
+    let scan_now = Utc.with_ymd_and_hms(2026, 9, 23, 12, 0, 0).unwrap();
+    let tdir = tmp.path().join("staged-transcripts");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    stage_tree_with_mtime(&fixtures_root().join("usage/transcripts"), &tdir, scan_now);
 
     // Claude: first scan parses, second scan hits cache
-    let c1 = scan_claude_stats(scan_now, Some(&tdir.join("claude")), tmp.path(), "claude-code");
+    let c1 = scan_claude_stats(scan_now, Some(&tdir.join("claude")), &state, "claude-code");
     assert_eq!(c1["available"], true);
     assert!(c1["scan"]["files_scanned"].as_u64().unwrap() >= 2);
     assert_eq!(c1["scan"]["files_cached"].as_u64().unwrap(), 0);
-    let c2 = scan_claude_stats(scan_now, Some(&tdir.join("claude")), tmp.path(), "claude-code");
+    let c2 = scan_claude_stats(scan_now, Some(&tdir.join("claude")), &state, "claude-code");
     assert_eq!(c2["scan"]["files_scanned"].as_u64().unwrap(), 0);
     assert!(c2["scan"]["files_cached"].as_u64().unwrap() >= 2);
     assert_eq!(c1["totals"], c2["totals"]);
     assert_eq!(c1["models"], c2["models"]);
 
-    // Verify claude message.id deduplication directly
+    // Verify claude message.id deduplication and tool_result filtering (timezone-invariant).
     let claude_a = claude_contribution(&tdir.join("claude/session-a.jsonl"), scan_now);
-    assert_eq!(claude_a.days.len(), 2);
+    assert_eq!(claude_a.days.values().map(|d| d.tokens).sum::<i64>(), 1365);
+    assert_eq!(claude_a.days.values().map(|d| d.prompts).sum::<i64>(), 2);
+    assert_eq!(claude_a.models["claude-opus-5"].total_tokens, 1350);
+    assert_eq!(claude_a.models["claude-sonnet-5"].total_tokens, 15);
 
     // Codex
-    let codex_s = scan_codex_stats(scan_now, Some(&tdir.join("codex")), tmp.path());
+    let codex_s = scan_codex_stats(scan_now, Some(&tdir.join("codex")), &state);
     assert_eq!(codex_s["available"], true);
+    assert_eq!(codex_s["totals"]["tokens"], 920);
     let codex_c = codex_contribution(&tdir.join("codex/rollout-1.jsonl"), scan_now).unwrap();
-    assert!(!codex_c.days.is_empty());
+    assert_eq!(codex_c.days.values().map(|d| d.tokens).sum::<i64>(), 920);
     let local_limits = codex_local_rate_limits(scan_now, Some(&tdir.join("codex")));
     assert!(!local_limits["windows"].as_array().unwrap().is_empty());
 
     // Command Code + checkpoints negative control
-    let cc_s = scan_command_code_stats(scan_now, Some(&tdir.join("command-code")), tmp.path());
+    let cc_s = scan_command_code_stats(scan_now, Some(&tdir.join("command-code")), &state);
     assert_eq!(cc_s["available"], true);
+    assert_eq!(cc_s["totals"]["tokens"], 1820);
     let cc_ckpt = command_code_contribution(
         &tdir.join("command-code/aaaa-bbbb.checkpoints.jsonl"),
         scan_now,
@@ -317,7 +347,7 @@ fn test_transcript_scanners_and_caching() {
     assert!(cc_ckpt.days.is_empty());
 
     // Cline + messages negative control
-    let cline_s = scan_cline_stats(scan_now, Some(&tdir.join("clinepass")), tmp.path());
+    let cline_s = scan_cline_stats(scan_now, Some(&tdir.join("clinepass")), &state);
     assert_eq!(cline_s["available"], true);
     let cline_msg = cline_contribution(
         &tdir.join("clinepass/1790017816235_k9ukm.messages.json"),
@@ -344,40 +374,21 @@ fn test_opencode_sqlite_v1_and_v2_and_cache() {
     let ts_ms = (now - Duration::hours(2)).timestamp_millis();
 
     // Create a synthetic OpenCode SQLite DB with both v1 (message) and v2 (session_message) tables
-    let py = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import sqlite3, json, sys
-db, ts = sys.argv[1], int(sys.argv[2])
-con = sqlite3.connect(db)
-con.execute("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)")
-con.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)")
-# v2 prompt + opencode-go reply
-con.execute("INSERT INTO session_message VALUES ('m1','s1',1,?,'user',?)", (ts, json.dumps({"role":"user"})))
-con.execute("INSERT INTO session_message VALUES ('m2','s1',2,?,'assistant',?)", (ts+1000, json.dumps({
-    "role":"assistant","model":{"id":"kimi-k2","providerID":"opencode-go"},
-    "tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":10,"write":5},"total":190}
-})))
-# v1 migrated duplicate (should NOT double count)
-con.execute("INSERT INTO message VALUES ('m2','s1',?,?)", (ts+1000, json.dumps({
-    "role":"assistant","modelID":"kimi-k2","providerID":"opencode-go",
-    "tokens":{"input":100,"output":50,"total":150}
-})))
-# v1-only non-opencode-go reply (should be ignored)
-con.execute("INSERT INTO message VALUES ('m3','s2',?,?)", (ts+2000, json.dumps({
-    "role":"assistant","modelID":"local-qwen","providerID":"ollama",
-    "tokens":{"input":9999,"output":9999,"total":19998}
-})))
-con.commit()
-con.close()
-"#,
-        )
+    let (prompt, reply) = (ts_ms, ts_ms + 1000);
+    let sql = format!(
+        r#"CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT);
+INSERT INTO session_message VALUES ('m1','s1',1,{prompt},'user','{{"role":"user"}}');
+INSERT INTO session_message VALUES ('m2','s1',2,{reply},'assistant','{{"role":"assistant","model":{{"id":"kimi-k2","providerID":"opencode-go"}},"tokens":{{"input":100,"output":50,"reasoning":25,"cache":{{"read":10,"write":5}},"total":190}}}}');
+INSERT INTO message VALUES ('m2','s1',{reply},'{{"role":"assistant","modelID":"kimi-k2","providerID":"opencode-go","tokens":{{"input":100,"output":50,"total":150}}}}');
+INSERT INTO message VALUES ('m3','s2',{reply},'{{"role":"assistant","modelID":"local-qwen","providerID":"ollama","tokens":{{"input":9999,"output":9999,"total":19998}}}}');"#
+    );
+    let built = Command::new("sqlite3")
         .arg(&db_path)
-        .arg(ts_ms.to_string())
+        .arg(sql)
         .status()
-        .expect("python3 should build test sqlite db");
-    assert!(py.success());
+        .unwrap();
+    assert!(built.success());
 
     let state = tmp.path().join("state");
     fs::create_dir_all(&state).unwrap();
@@ -395,6 +406,27 @@ con.close()
     assert_eq!(s2["scan"]["files_scanned"], 0);
     assert_eq!(s2["scan"]["files_cached"], 1);
     assert_eq!(s2["totals"]["tokens"], 190);
+
+    // v1-only SQLite table with omitted `total` sums input + output + reasoning + cache.
+    let v1_db = tmp.path().join("opencode-v1.db");
+    let v1_state = tmp.path().join("state-v1");
+    fs::create_dir_all(&v1_state).unwrap();
+    let v1_sql = format!(
+        r#"CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+INSERT INTO message VALUES ('u1','s1',{prompt},'{{"role":"user"}}');
+INSERT INTO message VALUES ('a1','s1',{reply},'{{"role":"assistant","modelID":"v1-model","providerID":"opencode-go","tokens":{{"input":40,"output":20,"reasoning":15,"cache":{{"read":10,"write":5}}}}}}');"#
+    );
+    assert!(Command::new("sqlite3")
+        .arg(&v1_db)
+        .arg(v1_sql)
+        .status()
+        .unwrap()
+        .success());
+    let v1 = scan_opencode_stats(now, Some(&v1_db), &v1_state);
+    assert_eq!(v1["available"], true);
+    assert_eq!(v1["totals"]["tokens"], 90);
+    assert_eq!(v1["totals"]["prompts"], 1);
+    assert_eq!(v1["models"][0]["output_tokens"], 35);
 
     let run = Command::new(env!("CARGO_BIN_EXE_usage-stats"))
         .env("HOME", tmp.path())
@@ -625,7 +657,13 @@ fn test_http_guard_refuses_redirects_and_oversize_and_non_http() {
             let _ = stream.write_all(resp.as_bytes());
         }
     });
-    let err = http_json(&format!("http://{addr}/usage"), Some("tok"), None, Some(2.0)).unwrap_err();
+    let err = http_json(
+        &format!("http://{addr}/usage"),
+        Some("tok"),
+        None,
+        Some(2.0),
+    )
+    .unwrap_err();
     assert!(matches!(err, HttpError::HttpStatus { code: 302, .. }));
     let _ = handle.join();
 
@@ -711,10 +749,7 @@ fn test_ranking_validated_and_activity_and_headroom() {
         json!({"provider": "claude-code", "windows": [{"name": "5h", "remaining_pct": 42.0}]}),
         json!({"provider": "codex", "windows": [{"name": "week", "remaining_pct": 12.0}]}),
     ]);
-    assert_eq!(
-        tight,
-        Some(("codex".to_string(), "week".to_string(), 12.0))
-    );
+    assert_eq!(tight, Some(("codex".to_string(), "week".to_string(), 12.0)));
     assert_eq!(headroom_tone(12.0, 35.0, 15.0), "urgent");
     assert_eq!(headroom_tone(25.0, 35.0, 15.0), "warn");
     assert_eq!(headroom_tone(80.0, 35.0, 15.0), "ok");
@@ -742,9 +777,13 @@ fn test_ranking_validated_and_activity_and_headroom() {
             }
         ]
     });
-    attach_subscription_value(&mut doc, tmp.path(), Some(fixed_now()));
+    #[cfg(unix)]
+    subscription::attach(&mut doc, tmp.path(), fixed_now());
     assert_eq!(doc["comparison_mode"], "activity");
-    assert_eq!(doc["providers"][0]["activity"]["price"]["monthly_usd"], 100.0);
+    assert_eq!(
+        doc["providers"][0]["activity"]["price"]["monthly_usd"],
+        100.0
+    );
     assert_eq!(doc["providers"][0]["activity"]["observed_turns"], 40);
 }
 
@@ -797,7 +836,11 @@ fn test_cli_degraded_e2e_and_list_and_probe() {
         .env("TMOS_USAGE_PROVIDERS_DIR", &fix_defs)
         .output()
         .expect("run tmos-ai-usage --once");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let doc: Value = read_json(&tmp.path().join("usage.json")).expect("usage.json written");
     assert_eq!(doc["schema_version"], 3);
@@ -809,11 +852,14 @@ fn test_cli_degraded_e2e_and_list_and_probe() {
         );
     }
     assert!(rows.iter().all(|r| r["status"] != "ok"));
-    assert!(rows.iter().all(|r| !r["note"].as_str().unwrap_or("").is_empty()));
-    assert!(rows.iter().all(|r| r.get("stats").is_some()));
     assert!(rows
         .iter()
-        .any(|r| r["provider"].as_str().unwrap_or("").starts_with("definition:")));
+        .all(|r| !r["note"].as_str().unwrap_or("").is_empty()));
+    assert!(rows.iter().all(|r| r.get("stats").is_some()));
+    assert!(rows.iter().any(|r| r["provider"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("definition:")));
 
     // --list-providers
     let list_out = Command::new(bin)
@@ -840,158 +886,4 @@ fn test_cli_degraded_e2e_and_list_and_probe() {
         .output()
         .unwrap();
     assert_eq!(probe_nobody.status.code(), Some(2));
-}
-
-// ------------------------------------------------------------------ 8. Direct Python vs Rust Parity
-
-#[test]
-fn test_direct_python_vs_rust_parser_parity() {
-    let collector_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../collector");
-    let py_out = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-from datetime import datetime, timezone
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import usage_collector as uc
-now = datetime(2026, 9, 21, 20, 0, 0, tzinfo=timezone.utc)
-fix = Path(sys.argv[2]) / "usage"
-res = {
-    "opencode": uc.parse_opencode(json.loads((fix / "opencode-go.json").read_text()), now),
-    "clinepass_limits": uc.parse_clinepass_limits(json.loads((fix / "clinepass-limits.json").read_text()), now),
-    "clinepass_fallback": uc.parse_clinepass(
-        json.loads((fix / "clinepass-plan.json").read_text()),
-        json.loads((fix / "clinepass-usages.json").read_text())["items"],
-        now,
-    ),
-    "command_code": uc.parse_command_code(
-        json.loads((fix / "command-code-credits.json").read_text()),
-        json.loads((fix / "command-code-subscription.json").read_text()),
-        now,
-    ),
-    "claude_code": uc.parse_claude_code(json.loads((fix / "claude-code-usage.json").read_text()), "max", now),
-    "codex": uc.parse_codex(json.loads((fix / "codex-usage.json").read_text()), now),
-}
-print(json.dumps(res))
-"#,
-        )
-        .arg(&collector_dir)
-        .arg(fixtures_root())
-        .output()
-        .expect("python3 parity runner");
-    assert!(py_out.status.success(), "stderr: {}", String::from_utf8_lossy(&py_out.stderr));
-    let py: Value = serde_json::from_slice(&py_out.stdout).unwrap();
-
-    let now = parse_iso_str("2026-09-21T20:00:00Z").unwrap();
-    let rust = json!({
-        "opencode": parse_opencode(&load_fixture("usage/opencode-go.json"), Some(now)),
-        "clinepass_limits": parse_clinepass_limits(&load_fixture("usage/clinepass-limits.json"), Some(now)),
-        "clinepass_fallback": parse_clinepass(
-            &load_fixture("usage/clinepass-plan.json"),
-            &load_fixture("usage/clinepass-usages.json")["items"],
-            Some(now),
-        ),
-        "command_code": parse_command_code(
-            &load_fixture("usage/command-code-credits.json"),
-            &load_fixture("usage/command-code-subscription.json"),
-            Some(now),
-        ),
-        "claude_code": parse_claude_code(&load_fixture("usage/claude-code-usage.json"), Some("max".to_string()), Some(now), "claude-code"),
-        "codex": parse_codex(&load_fixture("usage/codex-usage.json"), Some(now)),
-    });
-
-    for key in [
-        "opencode",
-        "clinepass_limits",
-        "clinepass_fallback",
-        "command_code",
-        "claude_code",
-        "codex",
-    ] {
-        assert_eq!(
-            rust[key], py[key],
-            "Python vs Rust parity mismatch for {key}:\nRust: {}\nPy:   {}",
-            rust[key], py[key]
-        );
-    }
-}
-
-#[test]
-fn test_direct_python_vs_rust_definitions_and_transcripts_parity() {
-    let collector_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../collector");
-    let py_tmp = TempDir::new().unwrap();
-    let py_out = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-from datetime import datetime, timezone
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import usage_collector as uc
-now = datetime(2026, 9, 21, 20, 0, 0, tzinfo=timezone.utc)
-scan_now = datetime(2026, 9, 23, 0, 0, 0, tzinfo=timezone.utc)
-fix = Path(sys.argv[2])
-state = Path(sys.argv[3])
-specs, _ = uc.load_definitions([fix / "providers.d"])
-defs = {}
-for spec in specs:
-    resp = json.loads((fix / "providers.responses" / f"{spec['id']}.json").read_text())
-    defs[spec["id"]] = uc.parse_definition(spec, resp, now)
-tdir = fix / "usage" / "transcripts"
-scans = {
-    "claude": uc.scan_claude_stats(scan_now, tdir / "claude", state),
-    "codex": uc.scan_codex_stats(scan_now, tdir / "codex", state),
-    "command_code": uc.scan_command_code_stats(scan_now, tdir / "command-code", state),
-    "cline": uc.scan_cline_stats(scan_now, tdir / "clinepass", state),
-}
-print(json.dumps({"defs": defs, "scans": scans}))
-"#,
-        )
-        .arg(&collector_dir)
-        .arg(fixtures_root())
-        .arg(py_tmp.path())
-        .output()
-        .expect("python3 definitions/transcripts parity runner");
-    assert!(
-        py_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&py_out.stderr)
-    );
-    let py: Value = serde_json::from_slice(&py_out.stdout).unwrap();
-
-    // 1. Definitions parity
-    let now = fixed_now();
-    let (specs, _) = load_definitions(Some(&[fixtures_root().join("providers.d")]), &BUILTIN_IDS);
-    for spec in &specs {
-        let resp = load_fixture(&format!("providers.responses/{}.json", spec.id));
-        let rust_def = parse_definition(spec, &resp, Some(now));
-        assert_eq!(
-            rust_def, py["defs"][&spec.id],
-            "definition parity mismatch for {}",
-            spec.id
-        );
-    }
-
-    // 2. Transcript scans parity (totals, daily, recent_days, today, models)
-    let rust_tmp = TempDir::new().unwrap();
-    let scan_now = Utc.with_ymd_and_hms(2026, 9, 23, 0, 0, 0).unwrap();
-    let tdir = fixtures_root().join("usage/transcripts");
-    let rust_scans = json!({
-        "claude": scan_claude_stats(scan_now, Some(&tdir.join("claude")), rust_tmp.path(), "claude-code"),
-        "codex": scan_codex_stats(scan_now, Some(&tdir.join("codex")), rust_tmp.path()),
-        "command_code": scan_command_code_stats(scan_now, Some(&tdir.join("command-code")), rust_tmp.path()),
-        "cline": scan_cline_stats(scan_now, Some(&tdir.join("clinepass")), rust_tmp.path()),
-    });
-    for key in ["claude", "codex", "command_code", "cline"] {
-        for field in ["available", "coverage_days", "daily", "recent_days", "today", "totals", "models"] {
-            assert_eq!(
-                rust_scans[key][field], py["scans"][key][field],
-                "transcript scan parity mismatch for {key}.{field}:\nRust: {}\nPy:   {}",
-                rust_scans[key][field], py["scans"][key][field]
-            );
-        }
-    }
 }

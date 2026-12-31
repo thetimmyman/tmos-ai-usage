@@ -1,6 +1,6 @@
 // shell/plugins/tmos.usage/Model.js — every bit of arithmetic and formatting the surface does.
 //
-// Deliberately pure: it takes the document tools/usage_collector.py wrote and returns view rows.
+// Deliberately pure: it takes the document the collector wrote and returns view rows.
 // It never fetches, never guesses a number the collector did not provide, and never invents a
 // window a provider does not publish. Colour is returned as a *token name* ("urgent" | "warn" |
 // "ok" | "muted"), never a literal — the QML maps it onto qs.Commons Color tokens (gate N3).

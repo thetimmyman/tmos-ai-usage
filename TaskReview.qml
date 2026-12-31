@@ -249,7 +249,7 @@ Column {
         textFormat: Text.PlainText
         width: parent.width
         visible: !root.loading && root.providerTasks().length === 0 && root.errorText === ""
-        text: "No captured tasks for this provider. Future work must be recorded through task_runner.py run and verified explicitly; past tasks are not inferred."
+        text: "No captured tasks for this provider. Future work must be recorded through tmos-ai-task run and verified explicitly; past tasks are not inferred."
         color: root.secondary
         font.family: Style.font.family
         font.pixelSize: Style.font.caption

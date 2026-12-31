@@ -8,7 +8,13 @@ validated-task comparisons need additional evidence.
 
 ```sh
 omarchy plugin add https://github.com/thetimmyman/tmos-ai-usage --enable
+cd ~/.config/omarchy/plugins/tmos.usage && ./scripts/build.sh
 ```
+
+You need stable Rust and the SQLite development files. `./scripts/build.sh` builds
+every program the plugin uses. Run it again after each `omarchy plugin update`,
+which only fetches the source; until then the panel keeps the last reading and says
+that the programs are older than this plugin version.
 
 Click the AI usage item on the bar. On the first visit, the setup guide opens
 automatically, initializes private local folders and refreshes the collector.
@@ -17,8 +23,8 @@ Reopen the guide from **Set up AI Usage · start here** or, after finishing,
 **Setup · providers and optional tracking**. The X-RAY header also has **Setup**.
 No account sign-in or inference runs during setup.
 
-The core plugin needs Omarchy's Quickshell runtime and Python 3. It has no pip
-packages to install. Setup does not install Codex, Claude Code, Pi, or other
+The plugin needs Omarchy's Quickshell runtime and the programs you just built.
+Setup does not install Codex, Claude Code, Pi, or other
 provider applications.
 
 ## 2. Connect the accounts you already use
@@ -67,12 +73,12 @@ Go subscription activity. See [report imports](ECONOMICS.md#reports).
 asked for and nothing else: its memory gate and indexer, session-title
 synthesis and (when routed) its tokenSaver judge reach the model endpoint
 without a gateway event, so a ledger that reads the gateway alone undercounts
-the load it places on that endpoint. `collector/pilotdeck.py` reads the
+the load it places on that endpoint. `pilotdeck-import` reads the
 driver's event log together with the egress request log in front of the
 endpoint:
 
 ```sh
-python3 collector/pilotdeck.py \
+bin/pilotdeck-import \
   --log driver.jsonl --log egress.jsonl \
   --ledger ~/.local/state/tmos-ai-usage/pilotdeck-ledger.json \
   --summary ~/.local/state/tmos-ai-usage/pilotdeck-summary.json
@@ -93,8 +99,7 @@ bound while the calls themselves are complete. A model is never inferred —
 the judge may run on a different model from the turn. Re-importing a log, or
 an appended copy of it, adds nothing and retracts a judgement the grown log
 overturns; a truncated log is refused with a named reason, and `--strict`
-refuses the whole import. `collector/pilotdeck_usage.sql` is the same row for
-a SQL store, with the unique `(session_id, call_hash)` constraint.
+refuses the whole import. Each row is keyed uniquely by `(session_id, call_hash)`.
 
 **Task capture.** In Setup, choose **Enable** beside **Task command** to install
 `tmos-ai-task` into `~/.local/bin/`. It links the bundled wrapper and refuses an unrelated existing command. Ensure that directory
@@ -102,8 +107,9 @@ is on your PATH, then run `tmos-ai-task --help`. You choose the native agent com
 to wrap; running it can consume that provider's allowance. Captured work stays
 pending until checks and explicit review. Follow [Task evidence review](TASK-REVIEW.md).
 
-**Pi observation.** With Pi 0.87+ installed, [build the Rust event writer](integration/pi/README.md#installation)
-and choose **Enable** beside **Pi observer**.
+**Pi observation.** With Pi 0.87+ installed and the plugin built via
+`./scripts/build.sh` (see [Pi installation](integration/pi/README.md#installation)),
+choose **Enable** beside **Pi observer**.
 Setup links the bundled extension to `~/.pi/agent/extensions/tmos-ai-usage/` by
 default, or the absolute `PI_CODING_AGENT_DIR` inherited by the shell.
 If the action says **Unavailable**, confirm Pi is installed and on the shell's PATH.

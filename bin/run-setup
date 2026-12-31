@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run the bundled Rust setup helper (never a legacy binary on PATH).
+set -euo pipefail
+here="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
+# shellcheck source=bin/launch.sh
+source "$here/bin/launch.sh"
+launch "$here" bin/tmos-ai-usage-setup "$@"

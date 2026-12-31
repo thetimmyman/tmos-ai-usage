@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::ptr;
 
@@ -17,7 +17,6 @@ const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
-const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 
 extern "C" {
     fn sqlite3_open_v2(
@@ -52,17 +51,19 @@ pub struct ReadOnlyDb {
 
 impl ReadOnlyDb {
     pub fn open_readonly(path: &Path) -> Result<Self, String> {
-        let uri = format!("file:{}?mode=ro", path.to_string_lossy());
-        let c_uri = CString::new(uri).map_err(|e| format!("invalid path: {e}"))?;
-        let mut db: *mut Sqlite3 = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_open_v2(
-                c_uri.as_ptr(),
-                &mut db,
-                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
-                ptr::null(),
-            )
+        #[cfg(unix)]
+        let raw_path = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes()
         };
+        #[cfg(not(unix))]
+        let raw_owned = path.to_string_lossy().into_owned();
+        #[cfg(not(unix))]
+        let raw_path = raw_owned.as_bytes();
+        let c_path = CString::new(raw_path).map_err(|e| format!("invalid path: {e}"))?;
+        let mut db: *mut Sqlite3 = ptr::null_mut();
+        let rc =
+            unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, ptr::null()) };
         if rc != SQLITE_OK {
             let msg = if !db.is_null() {
                 let err = unsafe { CStr::from_ptr(sqlite3_errmsg(db)) }
@@ -152,15 +153,8 @@ impl ReadOnlyDb {
     fn prepare(&self, sql: &str) -> Result<Stmt<'_>, String> {
         let c_sql = CString::new(sql).map_err(|e| format!("invalid sql: {e}"))?;
         let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr(),
-                -1,
-                &mut stmt,
-                ptr::null_mut(),
-            )
-        };
+        let rc =
+            unsafe { sqlite3_prepare_v2(self.db, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
         if rc != SQLITE_OK || stmt.is_null() {
             return Err(self.errmsg());
         }
@@ -217,6 +211,3 @@ impl Drop for Stmt<'_> {
         }
     }
 }
-
-// Keep c_void imported if needed in future; silence unused warning.
-const _: Option<*const c_void> = None;

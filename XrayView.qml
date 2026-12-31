@@ -396,7 +396,7 @@ Rectangle {
                     width: parent.width
                     visible: root.showImportHelp
                     color: root.secondary
-                    text: "OpenCode JSON/Console CSV exports: copy into ~/.local/state/tmos-ai-usage/imports/ and refresh (with --state-dir, use that directory's imports/). For billing, run collector/billing_ledger.py --invoice <record.json> --evidence <private-receipt>; keep source material local. For outcome capture, use collector/task_runner.py run/verify/accept or put event JSONL in outcome-events/. Rejected and waiting counts above identify import problems without showing filenames or paths."
+                    text: "OpenCode JSON/Console CSV exports: copy into ~/.local/state/tmos-ai-usage/imports/ and refresh (with --state-dir, use that directory's imports/). For billing, run <tmos.usage>/bin/run-collector billing --invoice <record.json> --evidence <private-receipt>; keep source material local. For outcome capture, use tmos-ai-task run/verify/accept or put event JSONL in outcome-events/. Rejected and waiting counts above identify import problems without showing filenames or paths."
                 }
             }
             // Capacity: one row per subscription, in ranking order, named in full on its own row. The
@@ -644,7 +644,7 @@ Rectangle {
                 Label {
                     width: parent.width
                     color: root.secondary
-                    text: "Private receipt import: keep the original source receipt locally, prepare its invoice record, then run python3 <tmos.usage>/collector/billing_ledger.py --state-dir ~/.local/state/tmos-ai-usage --invoice <invoice-record.json> --evidence <private-source-receipt>. Enter processing fees in fees_usd separately from tax. The private ledger retains evidence; this view shows only approved billing fields."
+                    text: "Private receipt import: keep the original source receipt locally, prepare its invoice record, then run <tmos.usage>/bin/run-collector billing --state-dir ~/.local/state/tmos-ai-usage --invoice <invoice-record.json> --evidence <private-source-receipt>. Enter processing fees in fees_usd separately from tax. The private ledger retains evidence; this view shows only approved billing fields."
                 }
                 Column {
                     width: parent.width
@@ -734,7 +734,7 @@ Rectangle {
                             + ' · turns ' + root.metric(modelData.counts.turns)
                     }
                 }
-                Label { width: parent.width; color: root.secondary; text: root.selected && root.selected.outcomes.available ? "Observed ledger events are incomplete population coverage. Unrecorded tasks may be missing; these counts do not assert complete coverage." : "No outcome ledger summary is available. Record task lifecycle and turn events with outcome_ledger.py, then refresh the usage report. No counts are inferred from request success." }
+                Label { width: parent.width; color: root.secondary; text: root.selected && root.selected.outcomes.available ? "Observed ledger events are incomplete population coverage. Unrecorded tasks may be missing; these counts do not assert complete coverage." : "No outcome ledger summary is available. Record task lifecycle and turn events with tmos-ai-task ledger ingest, then refresh the usage report. No counts are inferred from request success." }
                 TaskReview {
                     width: parent.width
                     visible: root.selected !== null

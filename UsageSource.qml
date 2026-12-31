@@ -32,6 +32,12 @@ Item {
     signal setupFinished()
     Component.onCompleted: setupAction("status")
 
+    function setupBinPath() {
+        return Qt.resolvedUrl("bin/run-setup").toString().replace(/^file:\/\//, "");
+    }
+    function usageCommandPath() {
+        return Qt.resolvedUrl("bin/run-collector").toString().replace(/^file:\/\//, "");
+    }
     function setupAction(action) {
         if (["status", "initialize", "install-task-command", "install-pi-observer", "remove-task-command", "remove-pi-observer", "finish"].indexOf(action) < 0) return false;
         if (root.setupBusy) {
@@ -42,21 +48,26 @@ Item {
         setupStatus = "";
         setupRequest = action;
         root.setupBusy = true;
-        setupProcess.command = ["python3", Qt.resolvedUrl("collector/setup.py").toString().replace(/^file:\/\//, ""),
-            action, "--state-dir", root.stateDir];
+        setupProcess.command = [root.setupBinPath(), action, "--state-dir", root.stateDir];
         setupProcess.running = true;
         return true;
     }
     QSIo.Process {
         id: setupProcess
         stdout: QSIo.StdioCollector { id: setupOutput; waitForEnd: true }
+        stderr: QSIo.StdioCollector { id: setupErr; waitForEnd: true }
         onExited: function(code) {
             var completedAction = root.setupRequest;
             root.setupBusy = false;
             var response = null;
             try { response = JSON.parse(String(setupOutput.text || "")); } catch (e) {}
             if (code !== 0 || !response || response.error) {
-                root.setupError = response && response.error ? String(response.error).slice(0, 240) : "Setup could not finish. Check Python 3 is installed and retry.";
+                var detail = String(setupErr.text || "").replace(/\s+/g, " ").trim();
+                root.setupError = response && response.error
+                    ? String(response.error).slice(0, 240)
+                    : (code === 127 || code < 0 || !String(setupOutput.text || "").trim()
+                        ? (detail.length > 0 ? detail.slice(0, 160) : ("tmos-ai-usage-setup not found — build or install it (" + root.setupBinPath() + ")."))
+                        : "Setup could not finish. Check that tmos-ai-usage-setup is installed and retry.");
                 root.setupLoaded = true;
                 return;
             }
@@ -132,19 +143,19 @@ Item {
         root.priceError = "";
         root.priceStatus = "";
         root.priceRequest = {provider: provider, amount: n, cycle: cycle};
-        priceWriter.command = ["python3", Qt.resolvedUrl("collector/subscription_value.py").toString().replace(/^file:\/\//, ""),
+        priceWriter.command = [root.usageCommandPath(), "price",
             "--state-dir", root.stateDir, "--provider", provider, "--amount", String(n), "--cycle", cycle];
         priceWriter.running = true;
     }
     function taskReviewPath() {
-        return Qt.resolvedUrl("collector/task_review.py").toString().replace(/^file:\/\//, "")
+        return Qt.resolvedUrl("bin/tmos-ai-task").toString().replace(/^file:\/\//, "");
     }
     function refreshTaskReviews() {
         if (taskReviewLoading || taskReviewDeciding) return;
         taskReviewError = "";
         taskReviewStatus = "";
         taskReviewLoading = true;
-        taskReviewList.command = ["python3", taskReviewPath(), "list", "--state-dir", root.stateDir];
+        taskReviewList.command = [root.taskReviewPath(), "review", "list", "--state-dir", root.stateDir];
         taskReviewList.running = true;
     }
     function decideTask(taskRef, reviewer, decision, expectedRun, expectedVerification, semanticAccepted) {
@@ -153,7 +164,7 @@ Item {
             taskReviewError = "A current task run and reviewer are required for this decision.";
             return;
         }
-        var command = ["python3", taskReviewPath(), "decide", "--state-dir", root.stateDir,
+        var command = [root.taskReviewPath(), "review", "decide", "--state-dir", root.stateDir,
             "--task-ref", taskRef, "--reviewer", reviewer, "--decision", decision,
             "--expected-run", expectedRun];
         if (decision === "accept") {
@@ -171,9 +182,14 @@ Item {
     }
     QSIo.Process {
         id: priceWriter
+        stderr: QSIo.StdioCollector { id: priceWriterErr; waitForEnd: true }
         onExited: function(code) {
-            if (code !== 0) root.priceError = "Could not save subscription price.";
-            else {
+            if (code !== 0) {
+                var detail = String(priceWriterErr.text || "").replace(/\s+/g, " ").trim();
+                root.priceError = (code === 127 || code < 0)
+                    ? (detail.length > 0 ? detail.slice(0, 160) : ("tmos-ai-usage not found — build or install the collector (" + root.usageCommandPath() + ")."))
+                    : "Could not save subscription price.";
+            } else {
                 var request = root.priceRequest;
                 var row = root.providers.filter(p => p.id === request.provider)[0];
                 root.priceStatus = "Saved " + (row ? row.name : request.provider) + ": $"
@@ -186,10 +202,14 @@ Item {
         id: taskReviewList
         command: []
         stdout: QSIo.StdioCollector { id: taskReviewListOut; waitForEnd: true }
+        stderr: QSIo.StdioCollector { id: taskReviewListErr; waitForEnd: true }
         onExited: function(code) {
             root.taskReviewLoading = false;
             if (code !== 0) {
-                root.taskReviewError = "Could not read the private task review list.";
+                var detail = String(taskReviewListErr.text || "").replace(/\s+/g, " ").trim();
+                root.taskReviewError = (code === 127 || code < 0)
+                    ? (detail.length > 0 ? detail.slice(0, 160) : ("tmos-ai-task not found — build or install it (" + root.taskReviewPath() + ")."))
+                    : "Could not read the private task review list.";
                 root.taskReviews = [];
                 root.taskReviewTruncated = false;
                 root.taskReviewUnavailable = 0;
@@ -213,14 +233,18 @@ Item {
         id: taskReviewDecision
         command: []
         stdout: QSIo.StdioCollector { id: taskReviewDecisionOut; waitForEnd: true }
+        stderr: QSIo.StdioCollector { id: taskReviewDecisionErr; waitForEnd: true }
         onExited: function(code) {
             root.taskReviewDeciding = false;
             var response = null;
             try { response = JSON.parse(String(taskReviewDecisionOut.text || "")); } catch (e) {}
             if (code !== 0 || !response || response.ok !== true) {
+                var detail = String(taskReviewDecisionErr.text || "").replace(/\s+/g, " ").trim();
                 root.taskReviewError = response && (response.error || response.reason)
                     ? String(response.error || response.reason).slice(0, 180)
-                    : "Task decision could not be recorded; refresh the review list.";
+                    : ((code === 127 || code < 0)
+                        ? (detail.length > 0 ? detail.slice(0, 180) : ("tmos-ai-task not found — build or install it (" + root.taskReviewPath() + ")."))
+                        : "Task decision could not be recorded; refresh the review list.");
                 return;
             }
             root.refreshTaskReviews();
@@ -250,7 +274,9 @@ Item {
                 var detail = String(collectorErr.text || "").replace(/\s+/g, " ").trim();
                 root.refreshError = detail.length > 0
                     ? detail.slice(0, 160)
-                    : ("collector exited " + exitCode + " (" + root.collectorPath + ")");
+                    : ((exitCode === 127 || exitCode < 0)
+                        ? ("tmos-ai-usage not found — build or install the collector (" + root.collectorPath + ")")
+                        : ("collector exited " + exitCode + " (" + root.collectorPath + ")"));
             } else {
                 cache.reload();
             }

@@ -4,9 +4,9 @@ version: 2
 # updates are grouped into one PR; majors stay separate and ungrouped. Security
 # updates are not governed by this schedule or by cooldown.
 #
-# GitHub Actions is the only ecosystem with dependencies here (the project is
-# Python standard library and QML), and its minor and patch updates are
-# eligible for automerge (see dependabot-automerge.yml).
+# GitHub Actions is the only ecosystem updated here; the Rust crates stay at the
+# versions in Cargo.lock until somebody updates them. Minor and patch updates of
+# actions are eligible for automerge (see dependabot-automerge.yml).
 
 updates:
   - package-ecosystem: "github-actions"

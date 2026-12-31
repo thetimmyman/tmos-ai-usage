@@ -1,16 +1,21 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use tmos_ai_usage::collectors::{builtin_source, run_builtin_collector, BUILTIN_IDS};
+use tmos_ai_usage::collectors::{
+    builtin_source, load_extra_accounts, run_builtin_collector, BUILTIN_IDS,
+};
 use tmos_ai_usage::definitions::{
     collect_definition, credential_text, definition_failure, definition_url, load_definitions,
     resolve_credential, window_names, DefinitionSpec,
 };
 use tmos_ai_usage::http_guard::HttpError;
-use tmos_ai_usage::ranking::attach_subscription_value;
+#[cfg(unix)]
+use tmos_ai_usage::private_file;
+#[cfg(unix)]
+use tmos_ai_usage::report::{self, AttachOptions, HttpFetcher};
 use tmos_ai_usage::schema::{
-    default_state_dir, expand_tilde, scrub, try_lock_exclusive, unknown, write_cache_atomic,
+    default_state_dir, display_path, expand_tilde, now_utc, scrub, unknown,
 };
 
 #[derive(Parser, Debug)]
@@ -19,6 +24,9 @@ use tmos_ai_usage::schema::{
     about = "Collect AI subscription usage windows for tmos.usage."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Collect once and write the cache
     #[arg(long)]
     once: bool,
@@ -58,6 +66,42 @@ struct Cli {
     /// Skip optional Console service-account export
     #[arg(long)]
     no_console_report: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Save a user-entered or receipt-derived subscription price
+    Price {
+        #[arg(long)]
+        state_dir: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long, allow_hyphen_values = true)]
+        amount: f64,
+        #[arg(long, value_parser = ["month", "year"])]
+        cycle: String,
+        #[arg(long, default_value = "user", value_parser = ["user", "receipt"])]
+        source_kind: String,
+        #[arg(long)]
+        source_sha256: Option<String>,
+    },
+    /// Import a private USD invoice record and its source receipt
+    Billing {
+        #[arg(long)]
+        state_dir: Option<String>,
+        #[arg(long)]
+        invoice: PathBuf,
+        #[arg(long)]
+        evidence: PathBuf,
+    },
+    /// Import an OpenCode request-log JSON export into a private ledger
+    ImportRequests {
+        export: PathBuf,
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long)]
+        summary: Option<PathBuf>,
+    },
 }
 
 fn list_providers(specs: &[DefinitionSpec], definition_rows: &[Value], as_json: bool) -> i32 {
@@ -119,10 +163,19 @@ fn list_providers(specs: &[DefinitionSpec], definition_rows: &[Value], as_json: 
             format!("GET {ep}")
         };
         for (label, value) in [
-            ("credential", row.get("credential").and_then(|v| v.as_str()).unwrap_or("")),
+            (
+                "credential",
+                row.get("credential").and_then(|v| v.as_str()).unwrap_or(""),
+            ),
             ("endpoint", ep_val.as_str()),
-            ("windows", row.get("windows").and_then(|v| v.as_str()).unwrap_or("")),
-            ("problem", row.get("problem").and_then(|v| v.as_str()).unwrap_or("")),
+            (
+                "windows",
+                row.get("windows").and_then(|v| v.as_str()).unwrap_or(""),
+            ),
+            (
+                "problem",
+                row.get("problem").and_then(|v| v.as_str()).unwrap_or(""),
+            ),
         ] {
             if !value.is_empty() {
                 println!("{:<10} {:<20} {:<11}{value}", "", "", format!("{label}:"));
@@ -139,7 +192,10 @@ fn list_providers(specs: &[DefinitionSpec], definition_rows: &[Value], as_json: 
 }
 
 fn print_probe(row: &Value) {
-    let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let status = row
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
     let note = row.get("note").and_then(|v| v.as_str()).unwrap_or("");
     if note.is_empty() {
         println!("status:     {status}");
@@ -277,24 +333,179 @@ fn probe(
     0
 }
 
+#[cfg(unix)]
+fn expand_path_buf(path: &Path) -> PathBuf {
+    path.to_str()
+        .map(expand_tilde)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn run_subcommand(command: Command) -> ExitCode {
+    match command {
+        Command::Price {
+            state_dir,
+            provider,
+            amount,
+            cycle,
+            source_kind,
+            source_sha256,
+        } => {
+            let dir = match private_file::resolve_state_dir(&expand_tilde(&state_dir)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("{}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            match report::subscription::save_price(
+                &dir,
+                &provider,
+                amount,
+                &cycle,
+                &source_kind,
+                source_sha256.as_deref(),
+                now_utc(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Command::Billing {
+            state_dir,
+            invoice,
+            evidence,
+        } => {
+            let raw_dir = state_dir
+                .as_deref()
+                .map(expand_tilde)
+                .unwrap_or_else(default_state_dir);
+            let dir = match private_file::resolve_state_dir(&raw_dir) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Invoice import failed: {}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            let invoice = match private_file::resolve_existing_parent(&expand_path_buf(&invoice)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Invoice import failed: {}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            let evidence = match private_file::resolve_existing_parent(&expand_path_buf(&evidence))
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Invoice import failed: {}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            match report::billing::import_invoice_file(&dir, &invoice, &evidence) {
+                Ok(true) => {
+                    println!("Imported invoice");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    println!("Invoice already imported");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Invoice import failed: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Command::ImportRequests {
+            export,
+            ledger,
+            summary,
+        } => {
+            let export = match private_file::resolve_existing_parent(&expand_path_buf(&export)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Import failed: {}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            let ledger = match private_file::resolve_state_file(&expand_path_buf(&ledger)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Import failed: {}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            let summary = match summary
+                .as_deref()
+                .map(|s| private_file::resolve_state_file(&expand_path_buf(s)))
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Import failed: {}", scrub(&err.to_string()));
+                    return ExitCode::from(2);
+                }
+            };
+            match report::request_log::import_cli(&export, &ledger, summary.as_deref()) {
+                Ok(result) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Import failed: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (specs, definition_rows) = load_definitions(None, &BUILTIN_IDS);
+
+    #[cfg(unix)]
+    if let Some(cmd) = cli.command {
+        return run_subcommand(cmd);
+    }
 
     if cli.selftest {
         let code = tmos_ai_usage::selftest::run_selftest();
         return ExitCode::from(code as u8);
     }
+
+    let (specs, definition_rows) = load_definitions(None, &BUILTIN_IDS);
+
     if cli.list_providers {
         let code = list_providers(&specs, &definition_rows, cli.json);
         return ExitCode::from(code as u8);
     }
 
-    let state_dir: PathBuf = cli
+    let raw_state_dir: PathBuf = cli
         .state_dir
         .as_deref()
         .map(expand_tilde)
         .unwrap_or_else(default_state_dir);
+
+    #[cfg(unix)]
+    let state_dir: PathBuf = match private_file::resolve_state_dir(&raw_state_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!(
+                "error: could not prepare state directory: {}",
+                scrub(&err.to_string())
+            );
+            return ExitCode::from(2);
+        }
+    };
+    #[cfg(not(unix))]
+    let state_dir: PathBuf = raw_state_dir;
 
     if let Some(ref pid) = cli.probe {
         let code = probe(pid, &specs, &definition_rows, &state_dir, cli.json);
@@ -303,24 +514,49 @@ fn main() -> ExitCode {
 
     if !cli.once {
         eprintln!(
-            "error: nothing to do: pass --once (optionally with --json), --list-providers, --probe ID, or --selftest"
+            "error: nothing to do: pass --once (optionally with --json), --list-providers, --probe ID, --selftest, or a subcommand (price, billing, import-requests)"
         );
         return ExitCode::from(2);
     }
 
-    if let Err(e) = std::fs::create_dir_all(&state_dir) {
-        eprintln!(
-            "warning: could not create {}: {}",
-            state_dir.display(),
-            scrub(&e.to_string())
-        );
+    let extra_accounts = load_extra_accounts(None);
+    if !cli.only.is_empty() {
+        for target in &cli.only {
+            let known = BUILTIN_IDS.contains(&target.as_str())
+                || specs.iter().any(|s| s.id == *target)
+                || extra_accounts.iter().any(|a| a.id == *target);
+            if !known {
+                eprintln!(
+                    "error: unknown provider '{target}'; --list-providers shows what there is"
+                );
+                return ExitCode::from(2);
+            }
+        }
     }
 
     #[cfg(unix)]
-    let _lock_guard = match try_lock_exclusive(&state_dir.join("collector.lock")) {
-        Ok(Some(f)) => Some(f),
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(_) => None,
+    if let Err(err) = private_file::ensure_private_dir(&state_dir) {
+        eprintln!(
+            "error: could not prepare state directory: {}",
+            scrub(&err.to_string())
+        );
+        return ExitCode::from(2);
+    }
+
+    #[cfg(unix)]
+    let _lock_guard = match private_file::lock_file(
+        &state_dir.join("collector.lock"),
+        private_file::LockMode::TryExclusive,
+    ) {
+        Ok(lock) => lock,
+        Err(private_file::PrivateFileError::WouldBlock) => return ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!(
+                "error: could not acquire collector lock: {}",
+                scrub(&err.to_string())
+            );
+            return ExitCode::from(2);
+        }
     };
 
     let only_opt = if cli.only.is_empty() {
@@ -328,15 +564,32 @@ fn main() -> ExitCode {
     } else {
         Some(cli.only.as_slice())
     };
-    let mut document = tmos_ai_usage::collect_all(only_opt, !cli.no_stats, &state_dir);
-    attach_subscription_value(&mut document, &state_dir, None);
+    let mut document = tmos_ai_usage::collect_all_loaded(
+        only_opt,
+        !cli.no_stats,
+        &state_dir,
+        &specs,
+        definition_rows,
+        &extra_accounts,
+    );
+
+    #[cfg(unix)]
+    {
+        let options = AttachOptions {
+            refresh_offers: !cli.no_offer_refresh,
+            refresh_console: !cli.no_console_report,
+        };
+        let fetcher = HttpFetcher::new(15.0);
+        report::attach(&mut document, &state_dir, options, now_utc(), &fetcher);
+    }
 
     let cache_path = state_dir.join("usage.json");
-    if let Err(e) = write_cache_atomic(&document, &cache_path) {
+    #[cfg(unix)]
+    if let Err(err) = private_file::write_json_atomic(&cache_path, &document, true) {
         eprintln!(
             "warning: could not write {}: {}",
-            cache_path.display(),
-            scrub(&e.to_string())
+            display_path(&cache_path),
+            scrub(&err.to_string())
         );
     }
     if cli.json {

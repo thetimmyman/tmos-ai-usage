@@ -4,8 +4,23 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createObserver, observation } from './observer.js';
 import extension from './index.js';
+
+const taskBin = fileURLToPath(new URL('../../bin/tmos-ai-task', import.meta.url));
+async function ingestEvents(root, directory) {
+  const ledger = path.join(root, 'outcome-ledger.json');
+  const files = (await fs.readdir(directory)).filter(name => name.endsWith('.jsonl')).sort();
+  let applied = 0;
+  for (const name of files) {
+    const result = spawnSync(taskBin, ['ledger', 'ingest', '--ledger', ledger, '--events', path.join(directory, name)], {encoding: 'utf8'});
+    assert.equal(result.status, 0, result.stderr);
+    applied += JSON.parse(result.stdout).applied;
+  }
+  const doc = JSON.parse(await fs.readFile(ledger, 'utf8'));
+  return {applied, tasks: Object.values(doc.tasks)};
+}
 
 const entry = (id, provider = 'commandcode', stopReason = 'stop') => ({type: 'message', id,
   timestamp: '2026-09-24T21:00:00.000Z', message: {role: 'assistant', provider, stopReason,
@@ -47,9 +62,10 @@ test('private atomic exports deduplicate replay/resume and separate mixed provid
   }
   const sidecar = (await fs.readdir(directory)).find(name => name.endsWith('.assistant-errors.json'));
   assert.equal(JSON.parse(await fs.readFile(path.join(directory, sidecar))).event_ids.length, 1);
-  // Verify compatibility with the real Python collector/ledger, entirely in temp state.
-  const result = spawnSync('python3', ['-c', `import sys,json;sys.path.insert(0,'collector');import outcome_ingest,outcome_ledger;from pathlib import Path;p=Path(sys.argv[1]);r=outcome_ingest.ingest(p);assert r['rejected_files']==0,r;d=json.loads((p/'outcome-ledger.json').read_text());assert all(t['status']=='pending' for t in d['tasks'].values());print(r['applied'])`, root], {encoding: 'utf8'});
-  assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout.trim(), '4');
+  // Verify compatibility with the real Rust outcome ledger, entirely in temp state.
+  const ingested = await ingestEvents(root, directory);
+  assert.equal(ingested.applied, 4);
+  assert.ok(ingested.tasks.length === 2 && ingested.tasks.every(t => t.status === 'pending'));
 });
 
 test('bounded queue and filesystem failure never reject caller or touch symlink target', async t => {
@@ -129,9 +145,12 @@ test('google-ai-ultra maps to antigravity and writes ledger-compatible pending e
   assert.equal(rows.filter(e => e.type === 'task_finalized').length, 0);
   const sidecar = (await fs.readdir(directory)).find(name => name.endsWith('.assistant-errors.json'));
   assert.equal(JSON.parse(await fs.readFile(path.join(directory, sidecar))).event_ids.length, 1);
-  const result = spawnSync('python3', ['-c', `import sys,json;sys.path.insert(0,'collector');import outcome_ingest;from pathlib import Path;p=Path(sys.argv[1]);r=outcome_ingest.ingest(p);assert r['rejected_files']==0,r;d=json.loads((p/'outcome-ledger.json').read_text());tasks=list(d['tasks'].values());assert len(tasks)==1 and tasks[0]['provider']=='antigravity' and tasks[0]['status']=='pending' and tasks[0]['turns']==2,tasks;print(r['applied'])`, root], {encoding: 'utf8'});
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '3');
+  const ingested = await ingestEvents(root, directory);
+  assert.equal(ingested.applied, 3);
+  assert.equal(ingested.tasks.length, 1);
+  assert.equal(ingested.tasks[0].provider, 'antigravity');
+  assert.equal(ingested.tasks[0].status, 'pending');
+  assert.equal(ingested.tasks[0].turns, 2);
 });
 
 test('session replacement start after shutdown observes first new turn with fresh writer', async t => {

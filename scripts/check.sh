@@ -1,41 +1,43 @@
 #!/usr/bin/env bash
 # scripts/check.sh — everything that must be true before a release, in one command.
 #
-#   1. the collector parses its fixtures offline, including the negative controls that must NOT be
+#   1. the Rust workspace formats cleanly, passes clippy with -D warnings, passes all unit and
+#      integration tests, and builds the release binaries
+#   2. the collector parses its fixtures offline, including the negative controls that must NOT be
 #      invented (empty transcript trees, a reply with no usage, a malformed payload) and the
 #      provider-definition fixtures, both the ones that load and the ones that must be rejected
-#   2. a full run with every endpoint pointed at a dead local port still exits 0, reports every
+#   3. a full run with every endpoint pointed at a dead local port still exits 0, reports every
 #      provider, and never claims "ok" for a refused endpoint: one provider's bad day is not an
 #      outage, and a network failure is never reported as a reading
-#   3. the QML parses against the installed shell, and the plugin folder validates against the
+#   4. the QML parses against the installed shell, and the plugin folder validates against the
 #      shell's own manifest rules
 #
-# SKIPs are printed, never silent: `omarchy plugin validate` only exists on Omarchy, and qmllint
+# SKIPs are printed, never silent: `omarchy plugin validate` only exists on Omarchy, and qmlformat
 # needs Qt's declarative tools, so a plain CI runner legitimately lacks both.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-PY=${PYTHON:-python3}
-# qmllint ships in Qt's declarative tools and is often not on PATH even when installed.
-QMLLINT=${QMLLINT:-$(command -v qmllint || echo /usr/lib/qt6/bin/qmllint)}
 rc=0
 
-echo "== python: syntax errors and undefined names (ruff, rules in ruff.toml)"
-if command -v ruff >/dev/null 2>&1; then
-    ruff check . || rc=1
+echo "== rust: format, clippy, unit and integration tests"
+cargo fmt --all -- --check || rc=1
+cargo clippy --workspace --all-targets -- -D warnings || rc=1
+cargo test --workspace || rc=1
+
+echo "== rust: build and stage release binaries"
+if bash scripts/build.sh; then
+    test "$(stat -c%s integration/pi/pi-turn-writer)" -le 2097152 || rc=1
 else
-    echo "SKIP ruff not installed"
+    rc=1
 fi
 
-echo "== request-log importer: offline accounting and privacy checks"
-"$PY" -m unittest discover -s collector -p 'test_*.py' || rc=1
 echo "== subscription ranking: shared model checks"
 node scripts/test-value.cjs || rc=1
 echo "== Pi observer: private pending activity export"
 node --test integration/pi/observer.test.js || rc=1
 
 echo "== collector: fixture selftest (offline)"
-"$PY" collector/usage_collector.py --selftest
+bin/run-collector --selftest
 self_rc=$?
 echo "== collector: selftest exit=$self_rc"
 [ $self_rc -eq 0 ] || rc=1
@@ -51,33 +53,36 @@ mkdir -p "$TMPRUN/.local/bin"
 # A locally installed legacy binary must not take over the X-Ray refresh.
 printf '%s\n' '#!/bin/sh' 'exit 19' > "$TMPRUN/.local/bin/tmos-ai-usage"
 chmod +x "$TMPRUN/.local/bin/tmos-ai-usage"
-env TMOS_USAGE_STATE_DIR="$TMPRUN" HOME="$TMPRUN" \
+env TMOS_USAGE_STATE_DIR="$TMPRUN" HOME="$TMPRUN" PATH="$TMPRUN/.local/bin:$PATH" \
     TMOS_AGY_BIN="$TMPRUN/missing-agy" \
     OPENCODE_GO_BASE="$DEAD" CLINE_API_BASE="$DEAD" COMMAND_CODE_API_BASE="$DEAD" \
     CLAUDE_API_BASE="$DEAD" CODEX_BACKEND_BASE="$DEAD" \
     TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" \
     bin/run-collector --once --no-offer-refresh --no-console-report >/dev/null 2>&1
 degraded_rc=$?
-"$PY" - "$TMPRUN/usage.json" <<'PYEOF'
-import json, sys
-doc = json.load(open(sys.argv[1]))
-assert "outcome_models" in doc and "outcome_import" in doc and "report_import" in doc
-rows = doc["providers"]
-bad = [r["provider"] for r in rows if r["status"] == "ok"]
-builtins = {"claude-code", "codex", "clinepass", "command-code", "opencode-go", "antigravity"}
-ids = [r["provider"] for r in rows]
-missing = sorted(builtins - set(ids))
-assert not missing, f"built-in providers missing from the document: {missing}"
-extra = [p for p in ids if p not in builtins]
-assert extra, "the definition fixtures produced no provider rows at all"
-assert not bad, f"a refused endpoint must never report ok: {bad}"
-assert all(r["note"] for r in rows), "every degraded provider owes a one-line reason"
-assert all("stats" in r for r in rows), "every provider carries a stats block, available or not"
-broken = [p for p in ids if p.startswith("definition:")]
-assert broken, "an unusable definition must still appear in the document, with its reason"
-print(f"providers={len(rows)} statuses=" + ",".join(sorted({r['status'] for r in rows})))
-print("cache is valid JSON; every provider degraded with a reason and a stats block")
-PYEOF
+USAGE_JSON="$TMPRUN/usage.json" node <<'JSEOF'
+const fs = require("node:fs");
+const doc = JSON.parse(fs.readFileSync(process.env.USAGE_JSON, "utf8"));
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+assert("outcome_models" in doc && "outcome_import" in doc && "report_import" in doc,
+  "missing outcome_models, outcome_import, or report_import");
+const rows = doc.providers;
+const builtins = ["claude-code", "codex", "clinepass", "command-code", "opencode-go", "antigravity"];
+const ids = rows.map(r => r.provider);
+const missing = builtins.filter(b => !ids.includes(b)).sort();
+assert(missing.length === 0, "built-in providers missing from the document: " + missing.join(", "));
+const extra = ids.filter(p => !builtins.includes(p));
+assert(extra.length > 0, "the definition fixtures produced no provider rows at all");
+const bad = rows.filter(r => r.status === "ok").map(r => r.provider);
+assert(bad.length === 0, "a refused endpoint must never report ok: " + bad.join(", "));
+assert(rows.every(r => Boolean(r.note)), "every degraded provider owes a one-line reason");
+assert(rows.every(r => "stats" in r), "every provider carries a stats block, available or not");
+const broken = ids.filter(p => p.startsWith("definition:"));
+assert(broken.length > 0, "an unusable definition must still appear in the document, with its reason");
+const statuses = [...new Set(rows.map(r => r.status))].sort().join(",");
+console.log(`providers=${rows.length} statuses=${statuses}`);
+console.log("cache is valid JSON; every provider degraded with a reason and a stats block");
+JSEOF
 check_rc=$?
 rm -rf "$TMPRUN"
 echo "== collector: degraded run exit=$degraded_rc, cache check exit=$check_rc"
@@ -87,11 +92,11 @@ echo "== collector: degraded run exit=$degraded_rc, cache check exit=$check_rc"
 # --list-providers must never need the network, a probe of a refused endpoint must still exit 0
 # (the reason is the answer), and an id that nobody defines must exit 2.
 echo "== collector: provider definitions (list + probe, no network)"
-env TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" "$PY" collector/usage_collector.py --list-providers >/dev/null 2>&1
+env TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" bin/run-collector --list-providers >/dev/null 2>&1
 list_rc=$?
-env TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" "$PY" collector/usage_collector.py --probe refused >/dev/null 2>&1
+env TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" bin/run-collector --probe refused >/dev/null 2>&1
 probe_rc=$?
-env TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" "$PY" collector/usage_collector.py --probe nobody >/dev/null 2>&1
+env TMOS_USAGE_PROVIDERS_DIR="$FIXDEFS" bin/run-collector --probe nobody >/dev/null 2>&1
 absent_rc=$?
 echo "== collector: --list-providers exit=$list_rc, --probe refused exit=$probe_rc, --probe unknown exit=$absent_rc"
 [ $list_rc -eq 0 ] && [ $probe_rc -eq 0 ] && [ $absent_rc -eq 2 ] || rc=1

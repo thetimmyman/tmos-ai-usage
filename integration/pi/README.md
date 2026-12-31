@@ -8,14 +8,15 @@ never grant validation or ranking credit.
 
 ## Installation
 
-Requires Pi 0.87+ and the bundled Rust event writer. From a source checkout,
-build the writer with stable Rust at the plugin root before running the checks
-or enabling the observer.
+Requires Pi 0.87+ and the event writer `pi-turn-writer`. Build it in the plugin folder
+after installing or updating the plugin, before you enable the observer (needs stable
+Rust and the SQLite development files):
 
 ```sh
-cargo build --manifest-path rust/Cargo.toml --release --locked --bin pi-turn-writer
-install -m 755 rust/target/release/pi-turn-writer integration/pi/pi-turn-writer
+./scripts/build.sh
 ```
+
+A copied extension does not change with the plugin: copy it again after each build.
 
 In the plugin budget dropdown or X-RAY header, open **Setup** and choose
 **Enable** beside **Pi observer**. By default it creates a symlink from
@@ -95,7 +96,7 @@ From the plugin repository root:
 node --test integration/pi/observer.test.js
 ```
 
-Tests use temporary state only and include real Python inbox/ledger ingestion,
+Tests use temporary state only and include real Rust outcome-ledger ingestion,
 resume deduplication, concurrent writers, privacy getters, bounded queues,
 symlink refusal, generic error separation and branch navigation. No model calls.
 

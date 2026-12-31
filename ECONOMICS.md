@@ -32,7 +32,7 @@ they do not manufacture recognized-spend receipts for the validated-task compari
 For a receipt-derived provisional amount, provide its digest explicitly:
 
 ```sh
-python3 collector/subscription_value.py --state-dir ~/.local/state/tmos-ai-usage \
+bin/run-collector price --state-dir ~/.local/state/tmos-ai-usage \
   --provider clinepass --amount "$INVOICE_AMOUNT" --cycle year \
   --source-kind receipt --source-sha256 "$SOURCE_SHA256"
 ```
@@ -98,7 +98,7 @@ are retained. No Odysseus installation is required.
   data export is a manual privacy export, not a documented live usage API.
 
 ```bash
-python3 collector/request_log_import.py ~/Downloads/request-logs-2026-09-24.json \
+bin/run-collector import-requests ~/Downloads/request-logs-2026-09-24.json \
   --ledger ~/.local/state/tmos-ai-usage/request-ledger.json \
   --summary ~/.local/state/tmos-ai-usage/request-summary.json
 ```
@@ -161,7 +161,7 @@ recommendation is trustworthy.
 observation still needs callable-route, allowance and eligibility checks before
 dispatch. No paid fallback is enabled by this plugin.
 
-The companion Odysseus PS-679 change binds verified offers to dispatch and records explicit task outcomes. Its configuration and acceptance bridge are documented in `docs/PS679-USAGE-BRIDGE.md` in that repository. Native CLIs require the explicit wrapper below; installing this plugin does not silently replace their commands.
+The companion Odysseus change binds verified offers to dispatch and records explicit task outcomes. Its configuration and acceptance bridge are documented in `docs/PS679-USAGE-BRIDGE.md` in that repository. Native CLIs require the explicit wrapper below; installing this plugin does not silently replace their commands.
 
 ## Release checks
 
@@ -206,7 +206,7 @@ and [Codex/Work usage and Personal Analytics](https://help.openai.com/en/article
 Import a minimal invoice record and a private source receipt:
 
 ```sh
-python3 collector/billing_ledger.py --state-dir ~/.local/state/tmos-ai-usage \
+bin/run-collector billing --state-dir ~/.local/state/tmos-ai-usage \
   --invoice /private/invoice.json --evidence /private/original-receipt
 ```
 
@@ -234,14 +234,14 @@ Use an explicit wrapper around an existing agent command. It does not replace
 saved commands, install hidden hooks, or make an inference call on its own:
 
 ```sh
-python3 collector/task_runner.py run --state-dir ~/.local/state/tmos-ai-usage \
+tmos-ai-task run --state-dir ~/.local/state/tmos-ai-usage \
   --provider command-code --cohort repository-fixes --task-id fix-123 \
   --artifact /absolute/path/to/result.patch -- \
   command-code --model deepseek-v4.1-flash --print 'Implement the assigned fix'
-python3 collector/task_runner.py verify --state-dir ~/.local/state/tmos-ai-usage \
-  --task-id fix-123 --reviewer reviewer-id -- python3 -m unittest discover
+tmos-ai-task verify --state-dir ~/.local/state/tmos-ai-usage \
+  --task-id fix-123 --reviewer reviewer-id -- cargo test
 # After an independent review confirms the requested result:
-python3 collector/task_runner.py accept --state-dir ~/.local/state/tmos-ai-usage \
+tmos-ai-task accept --state-dir ~/.local/state/tmos-ai-usage \
   --task-id fix-123 --reviewer reviewer-id
 ```
 
@@ -267,7 +267,7 @@ by start time and reports their latest state, not a historical state reconstruct
 ## Publish a validated comparison
 
 A comparison producer must explicitly attest complete task and subscription-spend
-coverage. Use `comparison_publish.py --help` for its period/cohort/provider flags.
+coverage. Use `tmos-ai-task publish --help` for its period/cohort/provider flags.
 The publisher derives counts from terminal task records, verifies retained proofs,
 requires invoice service coverage across the comparison interval, and allocates
 all overlapping subscription cost including idle expense. It refuses pending

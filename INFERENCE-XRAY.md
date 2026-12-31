@@ -1,4 +1,4 @@
-# Inference X-RAY — TMOS AI Usage evolution (PS-679)
+# Inference X-RAY — TMOS AI Usage evolution
 
 Accepted direction, 2026-09-24. This expands TMOS AI Usage, with its existing
 `tmos.usage` identity and `thetimmyman/tmos-ai-usage` repository. The native QML
