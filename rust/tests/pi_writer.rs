@@ -7,10 +7,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn observe(root: &Path, input: &[u8]) -> bool {
-    let writer = option_env!("CARGO_BIN_EXE_pi-turn-writer").expect("native Pi writer");
-    let mut process = Command::new(writer)
+    let mut writer = Command::new("python3");
+    let mut process = writer
+        .arg("../integration/pi/write_event.py")
         .arg(root)
-        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
