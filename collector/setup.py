@@ -15,7 +15,7 @@ import pi_activity
 
 SCHEMA_VERSION = 1
 MAX_SETUP_BYTES = 64 * 1024
-REQUIRED_PI_FILES = ("index.js", "observer.js", "write_event.py", "package.json")
+REQUIRED_PI_FILES = ("index.js", "observer.js", "pi-turn-writer", "package.json")
 MAX_PI_FILE_BYTES = 2 * 1024 * 1024
 
 

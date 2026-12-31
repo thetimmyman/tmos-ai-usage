@@ -24,9 +24,9 @@ export function observation(sessionId, entry) {
 
 async function save(directory, item) {
   // Advisory lock lifetime follows this bounded child, including crashes.
-  const helper = fileURLToPath(new URL('./write_event.py', import.meta.url));
+  const helper = fileURLToPath(new URL('./pi-turn-writer', import.meta.url));
   await new Promise((resolve, reject) => {
-    const child = spawn('python3', [helper, directory], {stdio: ['pipe', 'ignore', 'ignore']});
+    const child = spawn(helper, [directory], {stdio: ['pipe', 'ignore', 'ignore']});
     const timeout = setTimeout(() => { child.kill('SIGKILL'); }, 2000);
     child.once('error', error => { clearTimeout(timeout); reject(error); });
     child.once('exit', code => { clearTimeout(timeout); code === 0 ? resolve() : reject(new Error('export_failed')); });
