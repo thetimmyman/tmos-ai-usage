@@ -115,3 +115,18 @@ fn never_advance_the_cursor_when_a_whole_page_is_rejected() {
     let next = responses(run(dir.path(), &scope, vec![Value::Null]));
     assert_eq!(next[0], json!({"cursor":"retry"}));
 }
+
+#[test]
+fn preserve_the_last_complete_page_when_later_metadata_cannot_be_decoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = "b".repeat(64);
+    let valid = json!({"items":[{"id":"a","promptTokens":4}],"nextToken":"retry"});
+    let mut invalid = json!({"items":[]});
+    let nested = (0..150).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    invalid["metadata"] = nested;
+    let receipt = responses(run(dir.path(), &scope, vec![valid, invalid]));
+    assert_eq!(receipt[2]["report"]["coverage"]["stored_records"], 1);
+    assert_eq!(receipt[2]["report"]["collection"]["pages"], 1);
+    let next = responses(run(dir.path(), &scope, vec![Value::Null]));
+    assert_eq!(next[0], json!({"cursor":"retry"}));
+}
