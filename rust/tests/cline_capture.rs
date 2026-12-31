@@ -130,3 +130,47 @@ fn preserve_the_last_complete_page_when_later_metadata_cannot_be_decoded() {
     let next = responses(run(dir.path(), &scope, vec![Value::Null]));
     assert_eq!(next[0], json!({"cursor":"retry"}));
 }
+
+#[test]
+fn merge_ten_pages_into_an_existing_large_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = "d".repeat(64);
+    let path = dir.path().join(format!("cline-history-{scope}.json"));
+    let mut checkpoint =
+        json!({"schema":1,"cursor":"first","records":{},"endpoint_exhausted":false});
+    for i in 0..42_000 {
+        checkpoint["records"][format!("{i:064x}")] = json!({
+            "promptTokens":4,"completionTokens":1,"cachedTokens":2,
+            "aiModelName":"original","costUsd":0.125
+        });
+    }
+    std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    drop(checkpoint);
+    let pages = (0..10)
+        .map(|page| {
+            let items: Vec<_> = (0..100)
+                .map(|i| {
+                    json!({
+                        "id":format!("unique-{page}-{i}"), "aiModelName":"next", "costUsd":0.25,
+                        "promptTokens":1,"completionTokens":0,"cachedTokens":0
+                    })
+                })
+                .collect();
+            json!({"items":items, "nextToken":format!("after-{page}")})
+        })
+        .collect();
+    let receipt = responses(run(dir.path(), &scope, pages));
+    assert_eq!(receipt[0], json!({"cursor":"first"}));
+    assert_eq!(receipt[9], json!({"cursor":"after-8"}));
+    let report = &receipt[10]["report"];
+    assert_eq!(report["coverage"]["stored_records"], 43_000);
+    assert_eq!(report["metrics"]["Input tokens"], 169_000);
+    assert_eq!(
+        report["metrics"]["Reported cost (unverified units)"],
+        5500.0
+    );
+    assert_eq!(report["coverage"]["backfill_pending"], true);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["cursor"], "after-9");
+    assert_eq!(saved["records"].as_object().unwrap().len(), 43_000);
+}

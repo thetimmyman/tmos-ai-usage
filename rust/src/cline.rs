@@ -209,7 +209,10 @@ fn message(reader: &mut impl BufRead) -> io::Result<Value> {
     reader
         .take((MAX_BYTES + 1) as u64)
         .read_until(b'\n', &mut frame)?;
-    if frame.len() > MAX_BYTES || frame.last() != Some(&b'\n') {
+    if frame.last() != Some(&b'\n') {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if frame.len() > MAX_BYTES {
         return Err(INVALID.into());
     }
     serde_json::from_slice(&frame).map_err(|_| INVALID.into())
@@ -278,7 +281,16 @@ pub fn capture(dir: &Path, at: chrono::DateTime<chrono::Utc>) -> io::Result<()> 
     let mut stored = record_bytes(&records)?;
     for _ in 0..max_pages {
         send(&mut output, &json!({"cursor":current}))?;
-        let response = message(&mut input)?;
+        let response = match message(&mut input) {
+            Ok(page) => page,
+            // A bad provider page is retryable. A disconnected caller or a
+            // broken pipe aborts the transaction without moving its cursor.
+            Err(e) if e.kind() == INVALID => {
+                reason = UNAVAILABLE;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         let Some((incoming, next)) = page(&response) else {
             reason = UNAVAILABLE;
             break;
