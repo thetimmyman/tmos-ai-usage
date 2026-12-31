@@ -104,3 +104,100 @@ fn rejects_untrusted_input_and_preserves_unsafe_files() {
     assert!(!observe(&root, valid.as_bytes()));
     assert_eq!(fs::metadata(&log).unwrap().len(), 0);
 }
+
+#[test]
+fn resumes_a_legacy_export_and_stops_at_both_limits() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = root.join(format!("pi-{}.jsonl", "a".repeat(64)));
+    let item = sample();
+    let started = json!({
+        "type": "task_registered", "task_id":item["task_id"],
+        "event_id":format!("{}:registered",item["task_id"].as_str().unwrap()),
+        "provider":item["provider"], "cohort":"pi-observed-provider-session",
+        "started_at":item["occurred_at"]
+    });
+    let mut history = format!("{started}\n");
+    for n in 0..4998 {
+        let event = json!({
+            "type":"turns_recorded", "task_id":item["task_id"],
+            "event_id":format!("pi-turn:{n:064x}"), "turns":1,
+            "errors":0,"occurred_at":item["occurred_at"]
+        });
+        history.push_str(&format!("{event}\n"));
+    }
+    fs::write(&log, &history).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(observe(root, item.to_string().as_bytes()));
+    let full = fs::read_to_string(&log).unwrap();
+    assert!(full.starts_with(&history));
+    assert_eq!(full.lines().count(), 5000);
+    assert!(observe(root, item.to_string().as_bytes()));
+    let mut next = item;
+    next["event_id"] = json!(format!("pi-turn:{}", "d".repeat(64)));
+    assert!(!observe(root, next.to_string().as_bytes()));
+    assert_eq!(fs::read_to_string(&log).unwrap(), full);
+    let too_large = vec![b' '; 2 * 1024 * 1024 + 1];
+    fs::write(&log, &too_large).unwrap();
+    assert!(!observe(root, next.to_string().as_bytes()));
+    assert_eq!(fs::read(&log).unwrap(), too_large);
+}
+
+#[test]
+fn setup_requires_an_executable_in_both_managed_and_copied_extensions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let plugin = root.join("plugin");
+    let bundle = plugin.join("integration/pi");
+    let installed = root.join("agent/extensions/tmos-ai-usage");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::create_dir(plugin.join("collector")).unwrap();
+    for name in [
+        "collector/setup.py",
+        "collector/pi_activity.py",
+        "integration/pi/package.json",
+        "integration/pi/index.js",
+        "integration/pi/observer.js",
+    ] {
+        fs::copy(Path::new("..").join(name), plugin.join(name)).unwrap();
+    }
+    let writer = bundle.join("pi-turn-writer");
+    fs::write(&writer, b"fixture").unwrap();
+    let invoke = |action: &str, success: bool| {
+        let result = Command::new("python3")
+            .arg(plugin.join("collector/setup.py"))
+            .args([action, "--state-dir"])
+            .arg(root.join("state"))
+            .env("HOME", root)
+            .env("PI_CODING_AGENT_DIR", root.join("agent"))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), success, "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let present = || invoke("status", true)["pi_observer"]["installed"] == true;
+    invoke("install-pi-observer", false);
+    assert!(!installed.is_symlink());
+    fs::set_permissions(&writer, fs::Permissions::from_mode(0o755)).unwrap();
+    invoke("install-pi-observer", true);
+    assert!(present());
+    fs::remove_file(&writer).unwrap();
+    assert!(!present());
+    invoke("remove-pi-observer", true);
+    assert!(!installed.is_symlink());
+    fs::write(&writer, b"fixture").unwrap();
+    fs::set_permissions(&writer, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(&installed).unwrap();
+    for entry in fs::read_dir(&bundle).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), installed.join(entry.file_name())).unwrap();
+    }
+    assert!(present());
+    fs::set_permissions(
+        installed.join("pi-turn-writer"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(!present());
+}
