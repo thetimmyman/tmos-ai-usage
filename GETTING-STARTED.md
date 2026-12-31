@@ -102,7 +102,8 @@ is on your PATH, then run `tmos-ai-task --help`. You choose the native agent com
 to wrap; running it can consume that provider's allowance. Captured work stays
 pending until checks and explicit review. Follow [Task evidence review](TASK-REVIEW.md).
 
-**Pi observation.** If you already use Pi 0.87+, choose **Enable** beside **Pi observer**.
+**Pi observation.** With Pi 0.87+ installed, [build the Rust event writer](integration/pi/README.md#installation)
+and choose **Enable** beside **Pi observer**.
 Setup links the bundled extension to `~/.pi/agent/extensions/tmos-ai-usage/` by
 default, or the absolute `PI_CODING_AGENT_DIR` inherited by the shell.
 If the action says **Unavailable**, confirm Pi is installed and on the shell's PATH.

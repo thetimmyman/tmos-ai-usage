@@ -8,7 +8,15 @@ never grant validation or ranking credit.
 
 ## Installation
 
-Requires an already installed Pi 0.87+ and Python 3 (standard library only).
+Requires Pi 0.87+ and the bundled Rust event writer. From a source checkout,
+build the writer with stable Rust at the plugin root before running the checks
+or enabling the observer.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --release --locked --bin pi-turn-writer
+install -m 755 rust/target/release/pi-turn-writer integration/pi/pi-turn-writer
+```
+
 In the plugin budget dropdown or X-RAY header, open **Setup** and choose
 **Enable** beside **Pi observer**. By default it creates a symlink from
 `~/.pi/agent/extensions/tmos-ai-usage/` to this bundled directory and refuses an
@@ -17,7 +25,7 @@ and does not sign into any account. See [Getting started](../../GETTING-STARTED.
 
 For manual installation, install this entire directory as
 `~/.pi/agent/extensions/tmos-ai-usage/`, including `index.js`, `observer.js`,
-`write_event.py` and `package.json`. Pi discovers user extension directories and the
+the executable `pi-turn-writer` and `package.json`. Pi discovers user extension directories and the
 manifest explicitly names `index.js`. Start a new Pi session, or `/reload` in a
 running session. Existing processes do not load newly installed extensions until
 reload. This installation does not edit CLI shims or provider settings.
@@ -66,7 +74,7 @@ the plugin state directory; disabling observation does not erase it.
 
 ## Failure and resource behavior
 
-Callbacks enqueue metadata without awaiting filesystem work. One bounded Python
+Callbacks enqueue metadata without awaiting filesystem work. One bounded Rust
 writer runs at a time, with a two-second process timeout, 256 queued observations,
 and atomic replacement under OS advisory `flock`. A crash releases its lock even
 though the harmless private `.lock` file remains. Independent Pi processes writing

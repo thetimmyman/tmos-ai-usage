@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 rust/target/
 /bin/usage-stats
+/integration/pi/pi-turn-writer

@@ -41,6 +41,13 @@ jobs:
           test -x /usr/lib/qt6/bin/qmllint
       - name: Install ruff
         run: python -m pip install -q ruff==0.16.6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - name: Stage the Pi writer for the installed observer tests
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --manifest-path rust/Cargo.toml --bin pi-turn-writer
+          install -m755 rust/target/release/pi-turn-writer integration/pi/pi-turn-writer
+          test "$(stat -c%s integration/pi/pi-turn-writer)" -le 2097152
       - name: Run the gate
         run: ./scripts/check.sh
 
@@ -80,8 +87,9 @@ jobs:
       - name: Exercise the installed scanner and full document publisher
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin usage-stats
+          cargo build --release --locked --bin usage-stats --bin pi-turn-writer
           install -m 755 target/release/usage-stats ../bin/usage-stats
+          install -m 755 target/release/pi-turn-writer ../integration/pi/pi-turn-writer
           cd ../collector
           TMOS_USAGE_NATIVE_STATS=1 python -m unittest test_cline_history test_inference_reports
           TMOS_USAGE_NATIVE_STATS=1 python -m unittest test_outcome_ingest test_outcome_ledger test_report_ingest test_request_log_import
@@ -93,7 +101,14 @@ jobs:
             test_usage_history.UsageHistoryTest.test_pruned_days_survive_while_recomputed_days_replace_stored_counts
           cd ..
           ./scripts/check.sh
-          sha256sum bin/usage-stats
+          sha256sum bin/usage-stats integration/pi/pi-turn-writer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: pi-turn-writer-linux-x64
+          path: integration/pi/pi-turn-writer
+          if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:

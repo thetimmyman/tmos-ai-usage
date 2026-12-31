@@ -325,7 +325,7 @@ private invoice history and explicit task-outcome capture are documented below.
 - `python3` (standard library only — no pip packages) for the collector.
 - `quickshell` / Omarchy Quattro, which provides the plugin runtime.
 - Optional task capture uses Bash and GNU `readlink` (coreutils), normally included with Omarchy.
-- Optional Pi observation requires an already installed Pi 0.87+; Setup installs only the observer.
+- Optional Pi observation requires Pi 0.87+ and the [native event writer](integration/pi/README.md#installation).
 - Node.js is used by the developer test suite; the core collector has no Node dependency.
 
 ## Remove
