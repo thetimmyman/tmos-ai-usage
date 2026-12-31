@@ -462,9 +462,8 @@ pub fn plugin_dir() -> Option<PathBuf> {
     if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
         return parent.parent().map(Path::to_path_buf);
     }
-    let mut cursor = Some(parent);
-    for _ in 0..5 {
-        let Some(dir) = cursor else { break };
+    // Cargo puts test programs up to six folders below the plugin.
+    for dir in parent.ancestors().take(8) {
         if dir.join("manifest.json").is_file()
             || dir
                 .join("collector")
@@ -474,7 +473,6 @@ pub fn plugin_dir() -> Option<PathBuf> {
         {
             return Some(dir.to_path_buf());
         }
-        cursor = dir.parent();
     }
     parent.parent().map(Path::to_path_buf)
 }
