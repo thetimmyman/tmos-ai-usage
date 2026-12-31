@@ -110,6 +110,9 @@ under the collection lock. It also summarizes observed tasks from a single ledge
 snapshot. On refresh it checks the request ledger and returns a new summary
 only when the current file is missing, unreadable or stale. The collector
 keeps the prior summary when the private ledger cannot be read.
+For Cline, the same executable validates the saved checkpoint once, merges each
+page by hashed record ID and saves the checkpoint once per refresh. The existing
+HTTP client retains the API key. A failed page preserves the last usable cursor.
 The full collector continues to assemble quota, billing and X-Ray data.
 Removing the executable restores the built-in readers.
 Rebuild the scanner when updating the plugin.

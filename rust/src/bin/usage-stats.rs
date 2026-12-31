@@ -7,7 +7,7 @@ use tmos_ai_usage::stats::{secondary_history, stats_for};
 
 #[derive(Parser)]
 struct Args {
-    #[arg(value_parser = ["codex", "claude-code", "clinepass", "command-code", "opencode-go", "antigravity", "outcomes", "inbox", "reports"])]
+    #[arg(value_parser = ["codex", "claude-code", "clinepass", "command-code", "opencode-go", "antigravity", "outcomes", "inbox", "reports", "cline-history"])]
     provider: String,
     at: DateTime<Utc>,
     state: PathBuf,
@@ -20,10 +20,21 @@ struct Args {
 fn main() -> Result<(), serde_json::Error> {
     let args = Args::parse();
     if let (Some(id), Some(root)) = (&args.account, &args.root) {
-        let Some(history) = secondary_history(&args.provider, id, root, args.at, &args.state) else {
+        let Some(history) = secondary_history(&args.provider, id, root, args.at, &args.state)
+        else {
             std::process::exit(2);
         };
         return serde_json::to_writer(io::stdout().lock(), &history);
+    }
+    if args.provider == "cline-history" {
+        #[cfg(unix)]
+        match tmos_ai_usage::cline::capture(&args.state, args.at) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => std::process::exit(2),
+            Err(_) => std::process::exit(1),
+        }
+        #[cfg(not(unix))]
+        std::process::exit(1);
     }
     if args.provider == "reports" {
         #[cfg(unix)]

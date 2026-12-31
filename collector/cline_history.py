@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import stat
+import subprocess
 from urllib.parse import quote, urlencode
 
 from subscription_value import atomic_json
@@ -15,12 +16,46 @@ MAX_BYTES = 32 * 1024 * 1024
 FIELDS = ('promptTokens', 'completionTokens', 'cachedTokens', 'costUsd')
 
 
+def _native(client, key, base, user, scope, max_pages, directory):
+    """Bridge the authenticated HTTP client to the native cursor walk."""
+    from inference_reports import unwrap
+    helper = Path(__file__).resolve().parents[1] / 'bin' / 'usage-stats'
+    url = base + '/api/v1/users/' + quote(str(user), safe='') + '/usages?'
+    with subprocess.Popen([helper, 'cline-history', client._now().isoformat(), directory],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          encoding='utf-8') as child:
+        frame = json.dumps(dict(scope=scope, max_pages=max_pages, max_records=MAX_RECORDS))
+        while True:
+            child.stdin.write(frame + '\n')
+            child.stdin.flush()
+            line = child.stdout.readline()
+            if not line:
+                if child.wait() == 2:
+                    raise ValueError('Invalid history checkpoint')
+                raise OSError('History reader unavailable')
+            request = json.loads(line)
+            if 'report' in request:
+                if child.wait() != 0:
+                    raise OSError('History reader unavailable')
+                return request['report']
+            params = {'limit': 100}
+            if request['cursor']:
+                params['cursor'] = request['cursor']
+            try:
+                page = unwrap(client.http_json(url + urlencode(params), key))
+                frame = json.dumps(page, allow_nan=False)
+            except Exception:
+                frame = 'null'
+
+
 def collect(client, key, base, user, max_pages, directory):
     from inference_reports import numeric, unwrap
     # Scope by authenticated account and endpoint, without retaining either or its key.
     scope = hashlib.sha256(json.dumps([base, str(user)]).encode()).hexdigest()
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.environ.get('TMOS_USAGE_NATIVE_STATS') == '1':
+        return _native(client, key, base, user, scope, max_pages, directory)
     path = directory / ('cline-history-' + scope + '.json')
     with os.fdopen(os.open(directory / 'cline-history.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

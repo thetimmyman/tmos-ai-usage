@@ -83,6 +83,7 @@ jobs:
           cargo build --release --locked --bin usage-stats
           install -m 755 target/release/usage-stats ../bin/usage-stats
           cd ../collector
+          TMOS_USAGE_NATIVE_STATS=1 python -m unittest test_cline_history test_inference_reports
           TMOS_USAGE_NATIVE_STATS=1 python -m unittest test_outcome_ingest test_outcome_ledger test_report_ingest test_request_log_import
           TMOS_USAGE_NATIVE_STATS=1 python -m unittest \
             test_usage_history.UsageHistoryTest.test_busy_window_includes_older_sessions \
