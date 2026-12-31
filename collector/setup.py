@@ -146,6 +146,11 @@ def _symlink_matches(path: Path, expected: Path) -> bool:
     return actual == expected.resolve()
 
 
+def _pi_bundle_ready(source: Path) -> bool:
+    return (all((source / name).is_file() and not (source / name).is_symlink()
+                for name in REQUIRED_PI_FILES) and os.access(source / "pi-turn-writer", os.X_OK))
+
+
 def _pi_tree_identical(destination: Path, source: Path) -> bool:
     try:
         info = os.lstat(destination)
@@ -167,7 +172,7 @@ def _pi_tree_identical(destination: Path, source: Path) -> bool:
             return False
     # Ignore unreferenced files. The manifest names index.js as the entrypoint;
     # unrelated existing files are left untouched and never read during install.
-    return True
+    return os.access(destination / "pi-turn-writer", os.X_OK)
 
 
 def _read_regular_bounded(path: Path, limit: int, *, owned: bool) -> bytes:
@@ -226,21 +231,20 @@ def _status(state_dir: Path, message: str = "") -> dict:
         task_reason = "not installed"
 
     pi_source = root / "integration" / "pi"
-    pi_files_ok = all((pi_source / name).is_file() and not (pi_source / name).is_symlink()
-                      for name in REQUIRED_PI_FILES)
+    pi_files_ok = _pi_bundle_ready(pi_source)
     pi_executable = shutil.which("pi")
     pi_available = pi_files_ok and pi_executable is not None
     pi_dest, pi_location_reason = _pi_destination()
     _check_existing_components(pi_dest.parent, target_must_be_owned=True)
-    pi_installed = _symlink_matches(pi_dest, pi_source)
-    if not pi_installed and os.path.lexists(pi_dest) and pi_dest.is_dir() and not pi_dest.is_symlink():
+    pi_installed = pi_files_ok and _symlink_matches(pi_dest, pi_source)
+    if pi_files_ok and pi_dest.is_dir() and not pi_dest.is_symlink():
         pi_installed = _pi_tree_identical(pi_dest, pi_source)
     if pi_installed:
         pi_reason = "installed; start a new Pi session or /reload to load the extension"
-    elif os.path.lexists(pi_dest):
-        pi_reason = "conflict: destination exists and was left unchanged"
     elif not pi_files_ok:
         pi_reason = "bundled Pi observer files are unavailable"
+    elif os.path.lexists(pi_dest):
+        pi_reason = "conflict: destination exists and was left unchanged"
     elif not pi_executable:
         pi_reason = "Pi CLI is not on PATH; install the observer later or install Pi first"
     else:
@@ -292,7 +296,7 @@ def _install_task_command() -> str:
 def _install_pi_observer() -> str:
     root = _plugin_root()
     source = root / "integration" / "pi"
-    if not source.is_dir() or not all((source / name).is_file() for name in REQUIRED_PI_FILES):
+    if not _pi_bundle_ready(source):
         raise ValueError("bundled Pi observer is unavailable")
     destination, location_reason = _pi_destination()
     parent = _safe_install_parent(destination.parent)
